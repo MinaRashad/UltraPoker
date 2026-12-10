@@ -72,6 +72,8 @@
     const deckTestSize = deckTestInitialCards.length;
     const deckTestColumns = 4;
     let deckTestDeck = [...deckTestInitialCards];
+    // Shuffle keys of the layers currently on the sample, most recent last.
+    const deckTestKeys = [];
 
     document.getElementById("cardCanvasContainer").appendChild(canvas);
     canvas.width = deckTestColumns * (cardWidth + 10) + 10;
@@ -82,7 +84,7 @@
       deckTestDeck.forEach((cardId, index) => {
         const x = 10 + (index % deckTestColumns) * (cardWidth + 10);
         const y = 10 + Math.floor(index / deckTestColumns) * (cardHeight + 10);
-        if (deckTestEngine.encryptionLayers.length > 0) {
+        if (deckTestKeys.length > 0) {
           drawCardBack(x, y);
           return;
         }
@@ -100,7 +102,7 @@
         drawCard(x, y, rank, suit, color);
       });
 
-      const layerCount = deckTestEngine.encryptionLayers.length;
+      const layerCount = deckTestKeys.length;
       document.getElementById("status").textContent =
         layerCount > 0
           ? `${layerCount} encryption layer(s) remain. Cards are face-down.`
@@ -111,14 +113,15 @@
     function recordStep(action) {
       const step = document.createElement("li");
       step.textContent =
-        `${action} — ${deckTestEngine.encryptionLayers.length} layer(s); first 10 values: ` +
+        `${action} — ${deckTestKeys.length} layer(s); first 10 values: ` +
         deckTestDeck.slice(0, deckTestSize).join(", ");
       document.getElementById("steps").prepend(step);
     }
 
     document.getElementById("encryptButton").addEventListener("click", () => {
       try {
-        deckTestDeck = deckTestEngine.applyDeckLayer(deckTestDeck);
+        deckTestDeck = deckTestEngine.applyShuffleLayer(deckTestDeck);
+        deckTestKeys.push(deckTestEngine.shuffleKey);
         renderSample();
         recordStep("Shuffled and encrypted");
       } catch (error) {
@@ -129,11 +132,11 @@
 
     document.getElementById("decryptButton").addEventListener("click", () => {
       try {
-        const layer = deckTestEngine.encryptionLayers.pop();
-        if (!layer) {
+        const key = deckTestKeys.pop();
+        if (key === undefined) {
           throw new Error("There are no encryption layers to remove.");
         }
-        deckTestDeck = deckTestDeck.map((card) => (card ^ layer.key) >>> 0);
+        deckTestDeck = deckTestDeck.map((card) => P2PEngine.cipher.decrypt(card, key));
         renderSample();
         recordStep("Decrypted one layer from every card; deck order is unchanged");
       } catch (error) {

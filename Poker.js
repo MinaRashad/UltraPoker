@@ -24,26 +24,21 @@ class Game {
  * @typedef {Object} PokerMessage
  * @property {string} [action]
  * @property {string} [requestId]
- * @property {string} [requester]
- * @property {string} [ownerId]
+ * @property {string} [deckId]
+ * @property {string|null} [ownerId]
  * @property {"private"|"public"} [visibility]
  * @property {number} [dealPosition]
- * @property {number} [layerIndex]
- * @property {number} [value]
- * @property {number} [position]
+ * @property {number} [key]
  */
 
 /**
- * Data sent to a peer that owns a layer needed to reveal one card.
- * @typedef {Object} CardLayerRequest
+ * A request to one peer for its card key at one deal position.
+ * @typedef {Object} CardKeyRequest
  * @property {string} peerId
- * @property {string} requester
+ * @property {string} deckId
  * @property {number} dealPosition
  * @property {string|null} ownerId
  * @property {"private"|"public"} visibility
- * @property {number} layerIndex
- * @property {number} value
- * @property {number} position
  */
 
 /**
@@ -58,7 +53,9 @@ class Game {
 /**
  * @typedef {Object} PendingCardRequest
  * @property {string} peerId
- * @property {(result: {value: number, position: number}) => void} resolve
+ * @property {string} deckId
+ * @property {number} dealPosition
+ * @property {(key: number) => void} resolve
  * @property {(error: Error) => void} reject
  * @property {ReturnType<typeof setTimeout>} timer
  */
@@ -92,6 +89,19 @@ class Poker extends Game {
         this.cardRequestCounter = 0;
         /** @type {boolean} */
         this.hasLeftGame = false;
+        /** @type {boolean} This peer has reached the showdown in the shared action sequence. */
+        this.showdownOpen = false;
+        /** @type {Object|null} Locally replayed shared betting state. */
+        this.gameState = null;
+        this.onGameState = null;
+        this.onPlayerAction = null;
+        this.onChatMessage = null;
+        this.onNextHandReady = null;
+        this.onNewHand = null;
+        this.nextHandReady = new Set();
+        this.nextHandReadyRevision = null;
+        this.chatMessageCounter = 0;
+        this.receivedChatMessages = new Set();
         /** @type {((entry: Object) => void)|null} */
         this.onCardLog = null;
 
@@ -114,6 +124,98 @@ class Poker extends Game {
         }
         this.order = [...order];
         this.players = [...order];
+    }
+
+    /** Open this peer's reveal gate after replay reaches showdown. */
+    openShowdown() {
+        this.showdownOpen = true;
+    }
+
+    /** Only live players' hole cards become public, and only during showdown. */
+    canRevealAtShowdown(ownerId) {
+        if (!this.showdownOpen || !this.order || this.gameState?.phase !== "showdown") {
+            return false;
+        }
+        const ownerIndex = this.order.indexOf(ownerId);
+        return ownerIndex >= 0 && Array.isArray(this.gameState.folded) &&
+            this.gameState.folded[ownerIndex] === false;
+    }
+
+    /** Tell the room owner this peer has finished resolving the current hand. */
+    notifyNextHandReady(revision) {
+        if (!this.order || this.connectionManager.id === this.order[0] ||
+            this.gameState?.phase !== "finished" || this.gameState.revision !== revision ||
+            this.nextHandReadyRevision === revision) return;
+        this.nextHandReadyRevision = revision;
+        this.connectionManager.sendGameMessage(this.order[0], "Poker", {
+            action: "next_hand_ready", revision,
+        });
+    }
+
+    /** Start the next deck ceremony after every peer has resolved the hand. */
+    beginNextHand() {
+        if (!this.order || this.connectionManager.id !== this.order[0] ||
+            this.gameState?.phase !== "finished" ||
+            !this.order.every((peerId) => this.nextHandReady.has(peerId))) {
+            throw new Error("Wait until every player is ready for the next hand.");
+        }
+        for (const peerId of this.order.slice(1)) {
+            this.connectionManager.sendGameMessage(peerId, "Poker", { action: "new_hand" });
+        }
+        this.resetForNextHand();
+    }
+
+    /** Reset local gameplay state after the owner announces a fresh hand. */
+    resetForNextHand() {
+        this.gameState = null;
+        this.showdownOpen = false;
+        this.nextHandReady.clear();
+        this.nextHandReadyRevision = null;
+        if (typeof this.onNewHand === "function") this.onNewHand();
+    }
+
+    /** Apply this peer's move locally and send the same sequenced move to every peer. */
+    submitAction(move, amount = 0) {
+        if (!this.order) throw new Error("Poker players have not been set.");
+        if (!this.gameState || this.gameState.currentPlayer !== this.connectionManager.id) {
+            throw new Error("It is not your turn.");
+        }
+        const action = {
+            playerId: this.connectionManager.id,
+            move,
+            amount,
+            revision: this.gameState.revision + 1,
+        };
+        for (const peerId of this.order) {
+            if (peerId === this.connectionManager.id) continue;
+            this.connectionManager.sendGameMessage(peerId, "Poker", {
+                action: "player_action", move, amount, revision: action.revision,
+            });
+        }
+        // Send the action first so peers process the turn transition before any
+        // follow-up requests (notably the simultaneous showdown card reveals).
+        if (typeof this.onPlayerAction === "function") this.onPlayerAction(action);
+    }
+
+    /** Broadcast a plain-text room chat message directly to every connected peer. */
+    sendChatMessage(text) {
+        const message = typeof text === "string" ? text.trim() : "";
+        if (!message || message.length > 500) {
+            throw new TypeError("Chat messages must contain 1 to 500 characters.");
+        }
+        const chatId = `${this.connectionManager.id}-${Date.now()}-${++this.chatMessageCounter}`;
+        this.receivedChatMessages.add(chatId);
+        if (this.receivedChatMessages.size > 500) {
+            this.receivedChatMessages.delete(this.receivedChatMessages.values().next().value);
+        }
+        this.onChatMessage?.({ peerId: this.connectionManager.id, text: message });
+        for (const peerId of new Set(this.connectionManager.peer_ids)) {
+            if (peerId === this.connectionManager.id ||
+                !this.connectionManager.peerConnections[peerId]?.open) continue;
+            this.connectionManager.sendGameMessage(peerId, "Poker", {
+                action: "chat_message", chatId, text: message,
+            });
+        }
     }
 
     /**
@@ -139,13 +241,13 @@ class Poker extends Game {
     }
 
     /**
-     * Resolve one card without changing the shared encrypted deck. Each peer
-     * removes only its own layer; private-card owners keep the final key removal
-     * local so their hole-card value is not sent to another player.
+     * Reveal one card by collecting every peer's card key for its position and
+     * removing them locally. Peers hand out a key only when the requester may
+     * see that card: its owner for a hole card, anyone for a public card.
      * @param {number} dealPosition
      * @returns {Promise<DecryptedCard>}
      */
-    async requestCard(dealPosition) {
+    async requestCard(dealPosition, { revealAtShowdown = false } = {}) {
         if (this.hasLeftGame) {
             throw new Error("You have left the game.");
         }
@@ -154,59 +256,35 @@ class Poker extends Game {
         }
 
         const ownerId = this.getCardOwner(dealPosition);
-        const visibility = ownerId === null ? "public" : "private";
-        if (visibility === "private" && ownerId !== this.connectionManager.id) {
+        if (revealAtShowdown && !this.canRevealAtShowdown(ownerId)) {
+            throw new Error("Only active players' cards can be revealed during showdown.");
+        }
+        const visibility = ownerId === null || revealAtShowdown ? "public" : "private";
+        if (ownerId !== null && !revealAtShowdown && ownerId !== this.connectionManager.id) {
             throw new Error("You may only request your own private cards.");
         }
 
-        let value = this.engine.EncryptedDeck[dealPosition];
-        let position = dealPosition;
-        const ownerLayerIndex = ownerId === null ? -1 : this.order.indexOf(ownerId);
-
+        const deckId = this.engine.deckId;
         try {
-            // Walk the layers backwards so each peer receives the card position and
-            // value that correspond to its own shuffle/encryption layer.
-            for (let layerIndex = this.order.length - 1; layerIndex >= 0; layerIndex -= 1) {
-                const peerId = this.order[layerIndex];
-                if (peerId === this.connectionManager.id) {
-                    if (visibility === "private" && layerIndex === ownerLayerIndex) {
-                        position = this.engine.getPreviousLayerCardPosition(position, layerIndex);
-                    } else {
-                        const decrypted = this.engine.decryptCardLayer(value, position, layerIndex);
-                        value = decrypted.value;
-                        position = decrypted.position;
-                    }
-                    this.logCardMessage("LOCAL DECRYPT", {
-                        dealPosition, layerIndex, value, position, visibility,
-                    });
-                } else {
-                    const result = await this.requestLayerFromPeer({
-                        peerId,
-                        requester: this.connectionManager.id,
-                        dealPosition,
-                        ownerId,
-                        visibility,
-                        layerIndex,
-                        value,
-                        position,
-                    });
-                    value = result.value;
-                    position = result.position;
-                }
+            // The cipher is commutative, so keys can be collected in parallel and
+            // removed in any order.
+            const keys = await Promise.all(this.order.map((peerId) =>
+                peerId === this.connectionManager.id
+                    ? this.engine.getCardKey(dealPosition)
+                    : this.requestKeyFromPeer({ peerId, deckId, dealPosition, ownerId, visibility })
+            ));
+            if (this.engine.deckId !== deckId) {
+                throw new Error("A new deck was dealt while this card was being revealed.");
             }
-
-            if (visibility === "private") {
-                value = this.engine.decryptOwnCard(value, ownerLayerIndex);
-                this.logCardMessage("OWNER FINAL DECRYPT", {
-                    dealPosition, layerIndex: ownerLayerIndex, value, visibility,
-                });
-            }
-
-            const card = this.engine.cardDefinitions[value];
-            if (typeof card !== "string") {
-                throw new Error("Decrypted card ID is not in this game's deck.");
-            }
-            return { cardId: value, card, ownerId, visibility, dealPosition };
+            const cardId = this.engine.revealCard(dealPosition, keys);
+            this.logCardMessage("CARD REVEALED", { dealPosition, visibility });
+            return {
+                cardId,
+                card: this.engine.cardDefinitions[cardId],
+                ownerId,
+                visibility,
+                dealPosition,
+            };
         } catch (error) {
             const details = error instanceof Error ? error.message : String(error);
             const reason =
@@ -236,43 +314,37 @@ class Poker extends Game {
     }
 
     /**
-     * Ask a remote layer owner to process one card and resolve when its response
-     * arrives. A timeout rejects the request rather than exposing a partial card.
-     * @param {CardLayerRequest} request
-     * @returns {Promise<{value: number, position: number}>}
+     * Ask one peer for its card key at a deal position and resolve when the key
+     * arrives. A timeout rejects the request.
+     * @param {CardKeyRequest} request
+     * @returns {Promise<number>}
      */
-    requestLayerFromPeer(request) {
+    requestKeyFromPeer({ peerId, deckId, dealPosition, ownerId, visibility }) {
         const requestId =
             `${this.connectionManager.id}-${Date.now()}-${++this.cardRequestCounter}`;
-        const message = { ...request, action: "decrypt_card", requestId };
+        const message = {
+            action: "card_key_request", requestId, deckId, dealPosition, ownerId, visibility,
+        };
 
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pendingCardRequests.delete(requestId);
-                reject(new Error(`Timed out waiting for ${request.peerId} to decrypt a card.`));
+                reject(new Error(`Timed out waiting for ${peerId} to send a card key.`));
             }, 10000);
 
             this.pendingCardRequests.set(requestId, {
-                peerId: request.peerId,
+                peerId,
+                deckId,
+                dealPosition,
                 resolve,
                 reject,
                 timer,
             });
             try {
-                this.logCardMessage("SEND DECRYPT REQUEST", {
-                    to: request.peerId,
-                    requestId,
-                    dealPosition: request.dealPosition,
-                    layerIndex: request.layerIndex,
-                    encryptedValue: request.value,
-                    encryptedPosition: request.position,
-                    visibility: request.visibility,
+                this.logCardMessage("SEND KEY REQUEST", {
+                    to: peerId, requestId, dealPosition, visibility,
                 });
-                this.connectionManager.sendGameMessage(
-                    request.peerId,
-                    "Poker",
-                    message
-                );
+                this.connectionManager.sendGameMessage(peerId, "Poker", message);
             } catch (error) {
                 clearTimeout(timer);
                 this.pendingCardRequests.delete(requestId);
@@ -291,100 +363,117 @@ class Poker extends Game {
         if (!message || typeof message.action !== "string") {
             throw new TypeError("Poker message must include an action.");
         }
-        if (message.action === "decrypt_card") {
-            await this.handleDecryptRequest(message, from);
-        } else if (message.action === "decrypt_card_result") {
-            this.handleDecryptResult(message, from);
+        if (message.action === "card_key_request") {
+            this.handleKeyRequest(message, from);
+        } else if (message.action === "card_key") {
+            this.handleKeyResult(message, from);
+        } else if (message.action === "player_action") {
+            if (!this.order || !this.order.includes(from) || typeof message.move !== "string" ||
+                !Number.isInteger(message.revision)) {
+                throw new Error("Invalid player action.");
+            }
+            if (typeof this.onPlayerAction === "function") {
+                this.onPlayerAction({ playerId: from, move: message.move,
+                    amount: message.amount, revision: message.revision });
+            }
+        } else if (message.action === "chat_message") {
+            if (!this.connectionManager.peer_ids.includes(from) ||
+                typeof message.chatId !== "string" ||
+                typeof message.text !== "string" || message.text.length < 1 || message.text.length > 500) {
+                throw new Error("Invalid chat message.");
+            }
+            if (this.receivedChatMessages.has(message.chatId)) return;
+            this.receivedChatMessages.add(message.chatId);
+            if (this.receivedChatMessages.size > 500) {
+                this.receivedChatMessages.delete(this.receivedChatMessages.values().next().value);
+            }
+            this.onChatMessage?.({ peerId: from, text: message.text });
+        } else if (message.action === "next_hand_ready") {
+            if (!this.order || this.connectionManager.id !== this.order[0] ||
+                !this.order.includes(from) ||
+                !["showdown", "finished"].includes(this.gameState?.phase) ||
+                message.revision !== this.gameState.revision) {
+                throw new Error("Invalid next-hand readiness message.");
+            }
+            this.nextHandReady.add(from);
+            this.onNextHandReady?.(from);
+        } else if (message.action === "new_hand") {
+            if (!this.order || from !== this.order[0] || this.gameState?.phase !== "finished") {
+                throw new Error("A new hand can only be started by the room owner after a hand ends.");
+            }
+            this.resetForNextHand();
         } else {
             throw new Error(`Unknown Poker message action: ${message.action}`);
         }
     }
 
     /**
-     * Validate that the sender may request this layer, decrypt that layer only,
-     * and return the transformed value and position to the requester.
-     * @param {PokerMessage} message
-     * @param {string} from
-     * @returns {Promise<void>}
-     */
-    async handleDecryptRequest(message, from) {
-        if (!this.engine.deckReady || !this.order) {
-            throw new Error("Cannot decrypt a card before the final deck is ready.");
-        }
-        this.logCardMessage("RECEIVE DECRYPT REQUEST", {
-            from,
-            requestId: message.requestId,
-            dealPosition: message.dealPosition,
-            layerIndex: message.layerIndex,
-            encryptedValue: message.value,
-            encryptedPosition: message.position,
-            visibility: message.visibility,
-        });
-
-        const layerIndex = this.order ? this.order.indexOf(this.connectionManager.id) : -1;
-        const expectedSender = message.requester;
-        const ownerId = this.getCardOwner(message.dealPosition);
-        const expectedVisibility = ownerId === null ? "public" : "private";
-        if (layerIndex < 0 || layerIndex !== message.layerIndex ||
-            from !== expectedSender ||
-            (message.visibility === "private" && message.requester !== ownerId) ||
-            message.ownerId !== ownerId || message.visibility !== expectedVisibility) {
-            throw new Error("Poker card-decryption request is not authorized or in order.");
-        }
-
-        const decrypted = this.engine.decryptCardLayer(
-            message.value,
-            message.position,
-            layerIndex
-        );
-        this.logCardMessage("LOCAL DECRYPT FOR REQUESTER", {
-            requester: message.requester,
-            requestId: message.requestId,
-            dealPosition: message.dealPosition,
-            layerIndex,
-            value: decrypted.value,
-            position: decrypted.position,
-        });
-
-        this.connectionManager.sendGameMessage(from, "Poker", {
-            action: "decrypt_card_result",
-            requestId: message.requestId,
-            layerIndex,
-            value: decrypted.value,
-            position: decrypted.position,
-            value: decrypted.value,
-            position: decrypted.position,
-        });
-        this.logCardMessage("SEND DECRYPT RESULT", {
-            to: from,
-            requestId: message.requestId,
-            layerIndex,
-        });
-    }
-
-    /**
-     * Match a decryption response to its outstanding request and resolve it.
+     * Send this peer's card key for one position, but only to a player allowed
+     * to see that card. The request names a position, not a value, so there is
+     * nothing for the requester to forge.
      * @param {PokerMessage} message
      * @param {string} from
      * @returns {void}
      */
-    handleDecryptResult(message, from) {
-        this.logCardMessage("RECEIVE DECRYPT RESULT", {
+    handleKeyRequest(message, from) {
+        if (!this.engine.deckReady || !this.order) {
+            throw new Error("Cannot hand out card keys before the final deck is ready.");
+        }
+        this.logCardMessage("RECEIVE KEY REQUEST", {
             from,
             requestId: message.requestId,
-            layerIndex: message.layerIndex,
-            value: message.value,
-            position: message.position,
+            dealPosition: message.dealPosition,
+            visibility: message.visibility,
+        });
+
+        const ownerId = this.getCardOwner(message.dealPosition);
+        const showdownReveal = ownerId !== null && message.visibility === "public" &&
+            this.canRevealAtShowdown(ownerId);
+        const expectedVisibility = ownerId === null || showdownReveal ? "public" : "private";
+        if (typeof message.requestId !== "string" ||
+            message.deckId !== this.engine.deckId ||
+            from === this.connectionManager.id || !this.order.includes(from) ||
+            message.ownerId !== ownerId || message.visibility !== expectedVisibility ||
+            (expectedVisibility === "private" && from !== ownerId)) {
+            throw new Error("Poker card-key request is not authorized.");
+        }
+
+        this.connectionManager.sendGameMessage(from, "Poker", {
+            action: "card_key",
+            requestId: message.requestId,
+            deckId: message.deckId,
+            dealPosition: message.dealPosition,
+            key: this.engine.getCardKey(message.dealPosition),
+        });
+        this.logCardMessage("SEND CARD KEY", {
+            to: from,
+            requestId: message.requestId,
+            dealPosition: message.dealPosition,
+        });
+    }
+
+    /**
+     * Match a card key to its outstanding request and resolve it.
+     * @param {PokerMessage} message
+     * @param {string} from
+     * @returns {void}
+     */
+    handleKeyResult(message, from) {
+        this.logCardMessage("RECEIVE CARD KEY", {
+            from,
+            requestId: message.requestId,
+            dealPosition: message.dealPosition,
         });
         const pending = this.pendingCardRequests.get(message.requestId);
         if (!pending || pending.peerId !== from ||
-            !Number.isInteger(message.value) || !Number.isInteger(message.position)) {
-            throw new Error("Unexpected or invalid Poker decryption response.");
+            message.deckId !== pending.deckId || message.dealPosition !== pending.dealPosition ||
+            !P2PEngine.cipher.isKey(message.key)) {
+            throw new Error("Unexpected or invalid Poker card key.");
         }
 
         clearTimeout(pending.timer);
         this.pendingCardRequests.delete(message.requestId);
-        pending.resolve({ value: message.value, position: message.position });
+        pending.resolve(message.key);
     }
 
     /**

@@ -3,7 +3,8 @@
 UltraPoker is a browser-based, peer-to-peer card-game prototype. The browser pages
 compose three layers: `PeerConnectionManager` transports messages, `P2PEngine`
 coordinates the generic encrypted deck, and `Poker` applies poker-specific card
-ownership and reveal rules. The demo UI lives in `poker.html`.
+ownership, reveal, action, and chat rules. The current demo UI lives in
+`poker_final_demo.html`.
 
 ## Components
 
@@ -22,14 +23,18 @@ to the engine; `"Poker"` game messages are routed to the poker handler.
 
 - Holds the card definitions and a deck represented by numeric card IDs.
 - Accepts a shared participant order with one leader at index `0`.
-- Applies one shuffle and one XOR obfuscation layer per participant, in order.
-- Keeps each participant's own key and shuffle permutation locally.
-- Stores the final encrypted deck and supports removal of one participant's
-  layer from a requested card.
+- Runs the two-phase deck ceremony (shuffle, then lock) described below.
+- Keeps each participant's keys locally: one shuffle key and one card key per
+  deal position.
+- Stores the final encrypted deck, hands out this peer's key for a position,
+  and reveals a card once it has every participant's key for that position.
 
 The engine is game-agnostic. It does not decide who receives a private card or
-when community cards are revealed. XOR is only a prototype obfuscation method;
-it is not cryptographically secure.
+when community cards are revealed. All layers go through `P2PEngine.cipher`,
+which must be commutative. It is currently XOR, a proof-of-concept placeholder:
+XOR is linear, so one known card reveals a whole-deck shuffle layer. Replacing
+it with a non-linear commutative cipher (for example SRA, `m^e mod P`) does not
+change the protocol.
 
 ### Poker (`Poker.js`)
 
@@ -38,11 +43,13 @@ it is not cryptographically secure.
   are public cards.
 - Allows a player to request only their own private cards. Public card requests
   can be made by any player.
-- Requests each other participant's required layer, verifies incoming requests
-  against the requester, card ownership, visibility, and layer order, then
-  returns the transformed card value and its mapped position.
-- Applies the requesting player's final private-key step locally for their own
-  private card.
+- Asks every other participant for its card key at a deal position. A peer
+  sends its key only if the requester owns that hole card, the card is public,
+  or the hole card belongs to an active player at showdown.
+- Removes all keys locally, so no peer ever decrypts a value chosen by another.
+- Broadcasts turn actions and room chat directly to connected peers.
+- Allows hole cards to be requested by all players only after each peer reaches
+  showdown in the shared action sequence; folded players' cards remain hidden.
 - Leaves the peer network if a card cannot be decrypted, since this may
   indicate a dishonest participant.
 
@@ -50,28 +57,45 @@ Poker does not reveal an entire encrypted deck. Reveal proceeds one card at a
 time, removing the relevant participant layers while leaving the shared final
 deck unchanged.
 
-### Poker demo (`poker.html`)
+### Final P2P demo (`poker_final_demo.html`)
 
 - A room host shares their PeerJS ID; guests connect to that ID.
-- The host starts the deck ceremony automatically when at least four peers
-  (including the host) are connected.
+- The host starts the deck ceremony after at least two players are connected.
 - Each player reveals their own two private cards locally.
-- The host advances the shared board through flop, turn, and river. Community
-  card requests are processed by every participant, and the UI shows the
-  revealed board.
+- The players replay the same sequenced fold/check/call/raise actions and each
+  peer independently validates turns and computes blinds, stacks, and the pot.
+- Each peer independently reveals the board as the hand advances through flop,
+  turn, and river, then reveals active players' hole cards at showdown, ranks
+  the hands, and calculates the pot award (including ties).
+- Once every peer marks the hand resolved, the room owner can deal another
+  freshly encrypted hand; the button rotates and the action history remains.
+- Shows whose turn it is, keeps a synchronized action history, and includes
+  room chat sent directly across the peer mesh.
 
-The demo focuses on the deck and reveal flow. Betting actions, blinds, hand
-ranking, showdown resolution, and pot settlement are not implemented.
+`poker_deal_demo.html` remains available as the earlier table demo.
+
+Gameplay has no authoritative host, but the room owner still starts the deck
+ceremony and chooses the participant order. This prototype has no consensus or
+recovery if peers disagree or disconnect; chips also reset for each hand.
 
 ## Deck ceremony
 
-1. The host creates the participant order and sends it to every participant.
-2. The host creates a numeric deck and applies its own shuffle and XOR layer.
-3. Each next participant accepts the deck only from the preceding participant
-   in the announced order, applies its own shuffle and XOR layer, then forwards
-   the result.
-4. The final participant returns the fully transformed deck to the host.
-5. The host distributes that final encrypted deck to all participants.
+The host creates the participant order and a random deck ID and sends both to
+every participant. The deck then passes through every participant twice, in
+order. Each participant accepts it only from the one before it.
+
+1. **Shuffle phase.** Each participant shuffles the whole deck and encrypts
+   every card with one shuffle key.
+2. **Lock phase.** The order is now final, so a position in the deck is a deal
+   position. Each participant removes its shuffle key and encrypts each
+   position `p` with its own card key `k[p]`.
+3. The participant who performs the last lock step sends the final deck to
+   everyone.
+
+Each participant ends with N+1 secret keys: one shuffle key, no longer needed,
+and one card key per deal position. During the shuffle phase every card
+carries the same keys, so a repeated value means a duplicated card and the deck
+is rejected.
 
 Reliable deck messages carry a transfer ID. Receivers acknowledge a transfer
 and avoid applying a retried transfer more than once. The acknowledgement
@@ -79,25 +103,26 @@ confirms receipt, not successful completion of game-level work.
 
 ## Card reveal
 
-The final deck's array position identifies the dealt card, while the numeric
-value at that position has had every participant's XOR layer applied. To reveal
-a card, the requester follows the layers in reverse order:
+To reveal the card at deal position `p`, a player asks every other participant
+for its card key `k[p]`, adds its own, and removes them all from the final
+deck's value at `p`. The cipher is commutative, so keys can arrive in any
+order. Requests name a position and a deck ID, never a value, so a requester
+cannot make a peer decrypt something else.
 
-1. The peer holding the next layer removes its own XOR key.
-2. That peer maps the card position through its own shuffle permutation to the
-   position in the previous layer.
-3. The peer returns the resulting value and position to the requester.
-4. For a private card, its owner removes their own final XOR key locally;
-   other players never receive that final private value.
-
-This is per-card processing. It does not restore or unshuffle the whole deck.
-For public cards, every participant may contribute their layer, so the final
-card value is visible to all participants.
+- **Hole card:** peers send `k[p]` only to the card's owner.
+- **Community card:** peers send `k[p]` to any player.
+- **Showdown:** peers send keys for the hole cards of players who have not
+  folded.
 
 ## Current limitations
 
-- The XOR layer is not secure encryption and the protocol is not resistant to
-  malicious participants.
+- The XOR cipher is not secure encryption: a player who saw the deck right
+  after the shuffle phase can read every card once they know one.
+- A peer can send a wrong card key. The requester notices that the card does
+  not decrypt, but not which peer cheated. Publishing all keys after the hand
+  for an audit would catch it.
+- Public card keys are given out on request at any time. Nothing yet stops a
+  player from asking for the turn or river early.
 - The host is a single point of coordination; leader election and recovery after
   host disconnection are not implemented.
 - Peer discovery and room membership are prototype-level and do not provide
