@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UltraPoker Final P2P Demo</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --ink: #e8eef7;
+      --muted: #9fb0c6;
+      --felt: #0d4a35;
+      --felt-edge: #093626;
+      --accent: #f5c451;
+      --panel: rgba(0, 0, 0, 0.22);
+      --cw: clamp(54px, 8.5vw, 92px);
+      --ccw: clamp(58px, 10vw, 104px);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      background: var(--bg);
+      font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; }
+    header h1 { margin: 0 0 4px; font-size: 1.4rem; }
+    header p { margin: 0; color: var(--muted); }
+    h2 { margin: 0 0 10px; font-size: 1.05rem; }
+
+    .lobby {
+      margin: 18px 0;
+      padding: 16px;
+      background: #111c30;
+      border: 1px solid #25344d;
+      border-radius: 12px;
+    }
+
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+    .row label { color: var(--muted); }
+
+    input, button {
+      min-height: 42px;
+      padding: 0 14px;
+      color: var(--ink);
+      background: #16233a;
+      border: 1px solid #33435c;
+      border-radius: 8px;
+      font: inherit;
+    }
+
+    input { min-width: min(100%, 300px); }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      color: #1b1402;
+      background: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    button.primary:not(:disabled):hover { filter: brightness(1.08); }
+    :focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
+
+    code {
+      padding: 2px 8px;
+      color: var(--accent);
+      background: #0b1220;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+      user-select: all;
+    }
+
+    #roomQr {
+      display: inline-block;
+      padding: 10px;
+      border-radius: 8px;
+      background: white;
+    }
+    #roomQr[hidden] { display: none; }
+
+    #players { margin: 6px 0 0; padding-left: 20px; color: var(--muted); }
+    #status { margin: 14px 0 0; color: var(--muted); min-height: 1.4em; }
+
+    .table {
+      padding: 20px;
+      border: 6px solid #3b2a1a;
+      border-radius: 20px;
+      background: radial-gradient(ellipse at 50% 30%, #13684a 0%, var(--felt) 60%, var(--felt-edge) 100%);
+      box-shadow: inset 0 0 40px rgba(0, 0, 0, 0.45);
+    }
+
+    .table[hidden] { display: none; }
+
+    .community {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 20px;
+      padding-bottom: 20px;
+      border-bottom: 1px dashed rgba(255, 255, 255, 0.18);
+    }
+
+    .slot { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+    .slot small {
+      color: rgba(255, 255, 255, 0.65);
+      font-size: 0.75rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .seats {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 14px;
+    }
+
+    .seat {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 12px;
+      background: var(--panel);
+      border: 2px solid transparent;
+      border-radius: 12px;
+    }
+
+    .seat.me { border-color: var(--accent); }
+    .seat h3 { margin: 0; font-size: 0.95rem; font-weight: 600; }
+    .seat h3 small { color: rgba(255, 255, 255, 0.6); font-weight: 400; margin-left: 4px; }
+    .hand { display: flex; gap: 8px; }
+    .note { margin: 16px 0 0; color: rgba(255, 255, 255, 0.65); font-size: 0.85rem; text-align: center; }
+    .game-controls { display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:8px; margin-top:16px; }
+    .game-controls[hidden] { display:none; }
+    .game-controls button { min-height:40px; padding:0 15px; color:var(--ink); background:#16233a; border:1px solid #33435c; border-radius:8px; font:inherit; cursor:pointer; }
+    .game-controls button:disabled { opacity:.45; cursor:not-allowed; }
+    .game-info { text-align:center; color:var(--accent); min-height:1.5em; }
+    .turn-indicator { margin:12px 0; padding:12px; text-align:center; border:1px solid #4b6282; border-radius:10px; background:#111c30; font-weight:700; }
+    .turn-indicator.your-turn { color:#1b1402; background:var(--accent); border-color:var(--accent); }
+    .lower-panels { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:18px; }
+    .panel { min-width:0; padding:16px; background:#111c30; border:1px solid #25344d; border-radius:12px; }
+    .panel h2 { margin:0 0 10px; }
+    .action-log, .chat-messages { display:flex; flex-direction:column; gap:6px; height:220px; margin:0; padding:10px; overflow:auto; list-style:none; background:#0b1220; border-radius:8px; }
+    .action-log li, .chat-messages li { overflow-wrap:anywhere; }
+    .chat-messages time { color:var(--muted); font-size:.78rem; margin-right:6px; }
+    .chat-form { display:flex; gap:8px; margin-top:10px; }
+    .chat-form input { flex:1; min-width:0; }
+    .chat-form button { flex:none; }
+    @media(max-width:700px) { .lower-panels { grid-template-columns:1fr; } }
+
+    .card { width: var(--cw); aspect-ratio: 2.5 / 3.5; perspective: 700px; }
+    .community .card { width: var(--ccw); }
+
+    .card-inner {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      transform-style: preserve-3d;
+      transition: transform 0.55s cubic-bezier(0.2, 0.7, 0.2, 1);
+    }
+
+    .card.up .card-inner { transform: rotateY(180deg); }
+
+    .face {
+      position: absolute;
+      inset: 0;
+      -webkit-backface-visibility: hidden;
+      backface-visibility: hidden;
+    }
+
+    .face.front { transform: rotateY(180deg); }
+
+    .face img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.45));
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .card-inner { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>UltraPoker · Final P2P demo</h1>
+      <p>Join a room, deal, then play a shared hand of Texas Hold’em. Every peer validates the same ordered betting actions and computes the hand locally.</p>
+    </header>
+
+    <section class="lobby" aria-label="Room">
+      <h2>Room</h2>
+      <div class="row">
+        <span>Your peer ID:</span> <code id="peerId">Connecting…</code>
+      </div>
+      <div id="roomQr" hidden></div>
+      <div class="row">
+        <button id="createButton" type="button" disabled>Create room</button>
+        <label for="roomId">or join with the room owner's ID</label>
+        <input id="roomId" type="text" autocomplete="off" spellcheck="false">
+        <button id="joinButton" type="button" disabled>Join room</button>
+      </div>
+      <h2>Players</h2>
+      <ul id="players"></ul>
+      <div class="row">
+        <button id="dealButton" class="primary" type="button" disabled>Deal</button>
+        <button id="retryButton" type="button" hidden>Retry drawing my cards</button>
+      </div>
+      <p id="status" role="status" aria-live="polite">Connecting to the peer network…</p>
+    </section>
+
+    <section class="table" id="table" aria-label="Poker table" hidden>
+      <p class="game-info" id="gameInfo" aria-live="polite"></p>
+      <p class="turn-indicator" id="turnIndicator" aria-live="polite">Waiting for a hand to start.</p>
+      <div class="community" id="community" aria-label="Community cards"></div>
+      <div class="seats" id="seats"></div>
+      <div class="game-controls" id="gameControls" hidden>
+        <button type="button" data-move="fold">Fold</button>
+        <button type="button" data-move="check">Check</button>
+        <button type="button" data-move="call">Call</button>
+        <button type="button" data-move="raise">Raise</button>
+      </div>
+      <div class="game-controls" id="nextHandControls" hidden>
+        <button type="button" id="nextHandButton">Deal next hand</button>
+        <span id="nextHandStatus"></span>
+      </div>
+      <p class="note">Hole cards are private during betting. At showdown, every peer independently reveals and ranks the active hands.</p>
+    </section>
+    <section class="lower-panels" aria-label="Game activity and room chat">
+      <section class="panel" aria-labelledby="actionHeading">
+        <h2 id="actionHeading">Action history</h2>
+        <ol class="action-log" id="actionLog" aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+      <section class="panel" aria-labelledby="chatHeading">
+        <h2 id="chatHeading">Room chat</h2>
+        <ul class="chat-messages" id="chatMessages" aria-live="polite" aria-relevant="additions"></ul>
+        <form class="chat-form" id="chatForm">
+          <input id="chatInput" type="text" maxlength="500" autocomplete="off" placeholder="Message the table" aria-label="Chat message" required>
+          <button class="primary" type="submit">Send</button>
+        </form>
+      </section>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.3.2/dist/peerjs.min.js"></script>
+  <script src="lib/qrcode.js"></script>
+  <!-- Your existing files, used as-is: networking, deck + encryption, card drawing and suits. -->
+  <script src="connectionManager.js"></script>
+  <script src="Engine.js"></script>
+  <script src="Poker.js"></script>
+  <script src="cardgenerator.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const $ = (id) => document.getElementById(id);
+      const setStatus = (message) => { $("status").textContent = message; };
+
+      if (typeof Peer === "undefined") {
+        setStatus("Could not load PeerJS from the CDN. Check your internet connection and reload.");
+        return;
+      }
+      if (typeof PeerConnectionManager === "undefined" || typeof P2PEngine === "undefined" ||
+          typeof Poker === "undefined" || typeof drawCard === "undefined") {
+        setStatus("Put this file next to connectionManager.js, Engine.js, Poker.js and cardgenerator.js.");
+        return;
+      }
+
+      const COMMUNITY_LABELS = ["Flop", "Flop", "Flop", "Turn", "River"];
+      const COMMUNITY_COUNT = COMMUNITY_LABELS.length;
+      const DRAW_START_DELAY_MS = 800; // lets every peer finish receiving the final encrypted deck
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      // ---------------------------------------------------------------- cards
+      // Suit symbol (as stored in the deck strings) -> suit name understood by drawCard().
+      // The last entry is the deck's 10th suit; Engine.js currently stores it as an empty
+      // string, so those cards are drawn with the "flower" suit from cardgenerator.js.
+      const SYMBOL_TO_SUIT = {
+        "♣": "club", "♦": "diamond", "♥": "heart", "♠": "spade",
+        "☪": "moon", "𖤓": "snowflake", "☘": "clover", "✝": "cross",
+        "☠": "skull", "᪥": "flower",
+      };
+      const CARD_RE = /^(10|[2-9AJQK])(.*)$/u;
+
+      // cardgenerator.js appends its own canvas to the page; we only use it as a drawing surface.
+      canvas.remove();
+
+      const faceCache = new Map();
+      let backUrl = null;
+
+      function sizeCanvasToCard() {
+        canvas.width = Math.ceil(cardWidth) + 2;
+        canvas.height = Math.ceil(cardHeight) + 2;
+      }
+
+      function describeCard(cardId) {
+        const match = CARD_RE.exec(cardId);
+        if (!match || !(match[2] in SYMBOL_TO_SUIT)) {
+          throw new Error(`Unrecognised card in deck: "${cardId}"`);
+        }
+        return { rank: match[1], suit: SYMBOL_TO_SUIT[match[2]] };
+      }
+
+      function faceUrl(cardId) {
+        if (faceCache.has(cardId)) return faceCache.get(cardId);
+        const { rank, suit } = describeCard(cardId);
+        sizeCanvasToCard();
+        drawCard(1, 1, rank, suit, suitColors[suit]);
+        const url = canvas.toDataURL("image/png");
+        faceCache.set(cardId, url);
+        return url;
+      }
+
+      function backImageUrl() {
+        if (!backUrl) {
+          sizeCanvasToCard();
+          drawCardBack(1, 1);
+          backUrl = canvas.toDataURL("image/png");
+        }
+        return backUrl;
+      }
+
+      function makeImage(src) {
+        const img = document.createElement("img");
+        img.src = src;
+        img.alt = "";
+        img.draggable = false;
+        return img;
+      }
+
+      function createCard() {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.setAttribute("role", "img");
+        card.setAttribute("aria-label", "Face-down card");
+
+        const inner = document.createElement("div");
+        inner.className = "card-inner";
+        const back = document.createElement("div");
+        back.className = "face back";
+        back.appendChild(makeImage(backImageUrl()));
+        const front = document.createElement("div");
+        front.className = "face front";
+
+        inner.append(back, front);
+        card.appendChild(inner);
+        return card;
+      }
+
+      function reveal(card, cardId) {
+        const { rank, suit } = describeCard(cardId);
+        card.querySelector(".front").replaceChildren(makeImage(faceUrl(cardId)));
+        card.setAttribute("aria-label", `${rank} of ${suit}`);
+        card.classList.add("up");
+      }
+
+      // ----------------------------------------------------------------- game
+      const connectionManager = new PeerConnectionManager();
+      const engine = new P2PEngine();
+      const poker = new Poker(connectionManager, engine);
+
+      let isLeader = false;
+      let joinedRoom = false;
+      let tableBuilt = false;
+      let drawingStarted = false;
+      let drawn = false;
+      let seatCards = []; // seatCards[playerIndex] = [card element, card element]
+      let boardCards = [];
+      const revealedPositions = new Set();
+      let lobbyKey = "";
+      let gameStarted = false;
+      let gameBusy = false;
+      let lastGameRevision = -1;
+      const pendingActions = new Map();
+      let handNumber = 0;
+      let waitingForNewDeck = false;
+
+      const shortId = (id) => id.slice(0, 6);
+      const isOpen = (peerId) => Boolean(
+        connectionManager.peerConnections[peerId] && connectionManager.peerConnections[peerId].open
+      );
+
+      $("createButton").addEventListener("click", () => {
+        isLeader = true;
+        const invitation = new URL(location.href);
+        invitation.searchParams.set("room", connectionManager.id);
+        $("roomQr").hidden = false;
+        new QRCode($("roomQr"), {
+          text: invitation.href,
+          width: 180,
+          height: 180,
+          useSVG: true,
+        });
+        setStatus("Room created. Scan the QR code or share your peer ID, then deal once players have joined.");
+      });
+
+      $("joinButton").addEventListener("click", () => {
+        const hostId = $("roomId").value.trim();
+        if (!hostId || hostId === connectionManager.id) {
+          setStatus("Enter a different player's peer ID to join their room.");
+          return;
+        }
+        joinedRoom = true;
+        connectionManager.connectToPeer(hostId, { force:true });
+        setStatus("Joining the room… waiting for the room owner to deal.");
+      });
+
+      $("dealButton").addEventListener("click", async () => {
+        const order = [connectionManager.id, ...new Set(connectionManager.peer_ids)].filter(Boolean);
+        try {
+          poker.setPlayers(order);
+          setStatus("Shuffling and encrypting the deck…");
+          await engine.startDeckCeremony(order);
+        } catch (error) {
+          setStatus(`Could not deal: ${error.message || error}`);
+        }
+      });
+
+      $("retryButton").addEventListener("click", () => draw());
+
+      $("chatForm").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const text = $("chatInput").value.trim();
+        if (!text) return;
+        try {
+          poker.sendChatMessage(text);
+          $("chatInput").value = "";
+          $("chatInput").focus();
+        } catch (error) {
+          setStatus(`Could not send chat: ${error.message || error}`);
+        }
+      });
+
+      $("gameControls").addEventListener("click", (event) => {
+        const move = event.target.closest("button")?.dataset.move;
+        if (!move || !poker.gameState || poker.gameState.phase !== "betting" ||
+            poker.gameState.currentPlayer !== connectionManager.id) return;
+        poker.submitAction(move, move === "raise" ? 20 : 0);
+      });
+
+      $("nextHandButton").addEventListener("click", async () => {
+        try {
+          const order = [...poker.order];
+          poker.beginNextHand();
+          setStatus("Shuffling and encrypting the next hand…");
+          await engine.startDeckCeremony(order);
+        } catch (error) {
+          setStatus(`Could not start the next hand: ${error.message || error}`);
+        }
+      });
+
+      poker.onGameState = (state) => renderGameState(state);
+      poker.onChatMessage = ({ peerId, text }) => appendChatMessage(peerId, text);
+      poker.onNextHandReady = () => updateNextHandControls();
+      poker.onNewHand = resetForNextHand;
+      engine.onDeckStage = ({ stage }) => {
+        if (stage === "fully-encrypted" && waitingForNewDeck) waitingForNewDeck = false;
+      };
+      poker.onPlayerAction = (action) => {
+        if (poker.gameState && action.revision <= poker.gameState.revision) return;
+        if (pendingActions.has(action.revision)) return;
+        pendingActions.set(action.revision, action);
+        drainActions();
+      };
+
+      connectionManager.getPeerId().then((id) => {
+        $("peerId").textContent = id;
+        setStatus("Connected. Create a room or join one.");
+        const requestedRoom = new URLSearchParams(location.search).get("room");
+        if (requestedRoom) {
+          $("roomId").value = requestedRoom;
+          $("joinButton").click();
+        }
+      }).catch((error) => {
+        setStatus(`Could not connect to the peer network: ${error.message || error}`);
+      });
+
+      function renderLobby() {
+        const ids = [...new Set([connectionManager.id, ...connectionManager.peer_ids])].filter(Boolean);
+        const key = ids.map((id) => `${id}:${id === connectionManager.id || isOpen(id)}`).join("|");
+        if (key === lobbyKey) return;
+        lobbyKey = key;
+        $("players").replaceChildren(...ids.map((id) => {
+          const item = document.createElement("li");
+          const name = connectionManager.peerNames[id] || shortId(id);
+          const status = id === connectionManager.id ? "you" : isOpen(id) ? "connected" : "connecting";
+          item.textContent = `${name} (${status})`;
+          return item;
+        }));
+      }
+
+      function updateControls() {
+        const hasId = Boolean(connectionManager.id);
+        const inRoom = isLeader || joinedRoom;
+        $("createButton").disabled = !hasId || inRoom;
+        $("joinButton").disabled = !hasId || inRoom;
+        $("roomId").disabled = inRoom;
+        const everyoneConnected = connectionManager.peer_ids.every(isOpen);
+        $("dealButton").disabled = !isLeader || connectionManager.peer_ids.length < 1 ||
+          !everyoneConnected || Boolean(engine.order);
+        $("dealButton").textContent = "Deal hand";
+      }
+
+      function buildTable() {
+        const order = poker.order;
+        const me = order.indexOf(connectionManager.id);
+        if (me < 0) throw new Error("This peer is missing from the encrypted deck's player order.");
+
+        seatCards = order.map(() => [createCard(), createCard()]);
+        boardCards = Array.from({ length: COMMUNITY_COUNT }, () => createCard());
+
+        $("seats").replaceChildren(...order.map((peerId, index) => {
+          const seat = document.createElement("div");
+          seat.className = index === me ? "seat me" : "seat";
+          const title = document.createElement("h3");
+          title.textContent = index === me ? `Player ${index + 1} (you)` : `Player ${index + 1}`;
+          const id = document.createElement("small");
+          id.textContent = shortId(peerId);
+          title.appendChild(id);
+          const hand = document.createElement("div");
+          hand.className = "hand";
+          hand.append(...seatCards[index]);
+          seat.append(title, hand);
+          return seat;
+        }));
+
+        $("community").replaceChildren(...boardCards.map((card, index) => {
+          const slot = document.createElement("div");
+          slot.className = "slot";
+          const caption = document.createElement("small");
+          caption.textContent = COMMUNITY_LABELS[index];
+          slot.append(card, caption);
+          return slot;
+        }));
+
+        $("table").hidden = false;
+        tableBuilt = true;
+        if (poker.gameState) {
+          lastGameRevision = -1;
+          renderGameState(poker.gameState);
+        }
+      }
+
+      async function requestWithRetry(position) {
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            return await poker.requestCard(position);
+          } catch (error) {
+            if (attempt >= 3) throw error;
+            await sleep(1000);
+          }
+        }
+      }
+
+      async function draw() {
+        $("retryButton").hidden = true;
+        setStatus("Drawing your cards…");
+        try {
+          const playerCount = poker.order.length;
+          const me = poker.order.indexOf(connectionManager.id);
+
+          // Same positions the repo uses: your cards are deck slots `me` and `me + n`,
+          // the community cards are the next slots after all players' private cards.
+          for (const slot of [0, 1]) {
+            const position = me + slot * playerCount;
+            if (revealedPositions.has(position)) continue;
+            const result = await requestWithRetry(position);
+            reveal(seatCards[me][slot], result.card);
+            revealedPositions.add(position);
+          }
+          drawn = true;
+          setStatus("Your private cards are ready. Starting the shared hand.");
+          startHand();
+        } catch (error) {
+          setStatus(`Could not draw your cards: ${error.message || error}`);
+          $("retryButton").hidden = false;
+        }
+      }
+
+      function broadcastState(state) {
+        poker.gameState = state;
+        if (typeof poker.onGameState === "function") poker.onGameState(state);
+      }
+
+      function playerLabel(peerId) {
+        if (peerId === connectionManager.id) return "You";
+        const index = poker.order?.indexOf(peerId) ?? -1;
+        return connectionManager.peerNames[peerId] || (index >= 0 ? `Player ${index + 1}` : shortId(peerId));
+      }
+
+      function addActionLog(message) {
+        const entry = document.createElement("li");
+        entry.textContent = message;
+        $("actionLog").append(entry);
+        while ($("actionLog").children.length > 80) $("actionLog").firstElementChild.remove();
+        $("actionLog").scrollTop = $("actionLog").scrollHeight;
+      }
+
+      function appendChatMessage(peerId, text) {
+        const item = document.createElement("li");
+        const time = document.createElement("time");
+        time.dateTime = new Date().toISOString();
+        time.textContent = new Date().toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" });
+        const sender = document.createElement("strong");
+        sender.textContent = `${playerLabel(peerId)}: `;
+        const body = document.createElement("span");
+        body.textContent = text;
+        item.append(time, sender, body);
+        $("chatMessages").append(item);
+        while ($("chatMessages").children.length > 100) $("chatMessages").firstElementChild.remove();
+        $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+      }
+
+      function startHand() {
+        if (gameStarted || !poker.order) return;
+        gameStarted = true;
+        const count = poker.order.length;
+        const stacks = Array(count).fill(100);
+        const bets = Array(count).fill(0);
+        const folded = Array(count).fill(false);
+        const button = handNumber % count;
+        handNumber += 1;
+        const smallBlind = count > 2 ? (button + 1) % count : button;
+        const bigBlind = (smallBlind + 1) % count;
+        stacks[smallBlind] -= 5; bets[smallBlind] = 5;
+        stacks[bigBlind] -= 10; bets[bigBlind] = 10;
+        const first = count > 2 ? (bigBlind + 1) % count : button;
+        broadcastState({ revision:0, phase:"betting", round:0, pot:15, bets, stacks, folded,
+          currentBet:10, currentPlayer:poker.order[first], acted:[], board:[], hands:null,
+          button:poker.order[button], message:"Pre-flop · blinds 5/10" });
+        addActionLog(`Hand ${handNumber} started · blinds 5/10`);
+        addActionLog(`${playerLabel(poker.order[smallBlind])} posts small blind 5`);
+        addActionLog(`${playerLabel(poker.order[bigBlind])} posts big blind 10`);
+      }
+
+      function publishNext(state, message) {
+        state.message = message;
+        broadcastState(state);
+      }
+
+      function resetForNextHand() {
+        gameStarted = false;
+        gameBusy = false;
+        drawn = false;
+        drawingStarted = false;
+        waitingForNewDeck = true;
+        pendingActions.clear();
+        revealedPositions.clear();
+        lastGameRevision = -1;
+        tableBuilt = false;
+        $("table").hidden = true;
+        $("gameInfo").textContent = "Preparing the next hand…";
+        $("turnIndicator").textContent = "Shuffling a fresh deck";
+        $("gameControls").hidden = true;
+        $("nextHandControls").hidden = true;
+        addActionLog(`Preparing hand ${handNumber + 1}`);
+      }
+
+      function updateNextHandControls() {
+        const state = poker.gameState;
+        const controls = $("nextHandControls");
+        controls.hidden = !isLeader || !state || state.phase !== "finished";
+        const everyoneReady = poker.order?.every((peerId) => poker.nextHandReady.has(peerId)) ?? false;
+        $("nextHandButton").disabled = !everyoneReady || !poker.order?.every((peerId) =>
+          peerId === connectionManager.id || isOpen(peerId));
+        $("nextHandStatus").textContent = everyoneReady
+          ? "All players are ready."
+          : "Waiting for every player to finish the hand…";
+      }
+
+      function drainActions() {
+        if (gameBusy || !poker.gameState) return;
+        const action = pendingActions.get(poker.gameState.revision + 1);
+        if (!action) return;
+        pendingActions.delete(action.revision);
+        gameBusy = true;
+        applyPlayerAction(action).catch((error) => {
+          setStatus(`Could not apply action: ${error.message || error}`);
+          gameBusy = false;
+        });
+      }
+
+      async function applyPlayerAction({ playerId, move, revision }) {
+        const state = poker.gameState;
+        if (!state || state.phase !== "betting" || state.currentPlayer !== playerId ||
+            !["fold","check","call","raise"].includes(move)) {
+          gameBusy = false;
+          drainActions();
+          return;
+        }
+        const index = poker.order.indexOf(playerId);
+        if (index < 0 || revision !== state.revision + 1) {
+          gameBusy = false;
+          drainActions();
+          return;
+        }
+        const due = Math.max(0, state.currentBet - state.bets[index]);
+        if (move === "check" && due > 0) { gameBusy = false; drainActions(); return; }
+        if (move === "fold") state.folded[index] = true;
+        if (move === "call" || move === "raise") {
+          const amount = Math.min(state.stacks[index], due + (move === "raise" ? 20 : 0));
+          state.stacks[index] -= amount; state.bets[index] += amount; state.pot += amount;
+          if (move === "raise") { state.currentBet = state.bets[index]; state.acted = []; }
+        }
+        state.acted.push(playerId);
+        state.revision = revision;
+        const actionText = move === "raise" ? `raises to ${state.bets[index]}` :
+          move === "call" ? `calls ${due}` : move === "check" ? "checks" : "folds";
+        addActionLog(`${playerLabel(playerId)} ${actionText}`);
+        const alive = poker.order.map((id, i) => ({id, i})).filter(({i}) => !state.folded[i]);
+        if (alive.length === 1) {
+          settleUncontested(state, alive[0].i);
+          gameBusy = false;
+          drainActions();
+          return;
+        }
+        const bettingComplete = alive.every(({id,i}) => state.acted.includes(id) && state.bets[i] === state.currentBet);
+        if (bettingComplete) {
+          await advanceRound(state);
+          gameBusy = false;
+          drainActions();
+          return;
+        }
+        let next = (index + 1) % poker.order.length;
+        while (state.folded[next]) next = (next + 1) % poker.order.length;
+        state.currentPlayer = poker.order[next];
+        publishNext(state, `${connectionManager.peerNames[playerId] || "Player"} ${move}d.`);
+        gameBusy = false;
+        drainActions();
+      }
+
+      function settleUncontested(state, winnerIndex) {
+        state.stacks[winnerIndex] += state.pot;
+        state.phase = "finished";
+        state.currentPlayer = null;
+        addActionLog(`${playerLabel(poker.order[winnerIndex])} wins ${state.pot} chips · all other players folded`);
+        publishNext(state, `${connectionManager.peerNames[poker.order[winnerIndex]] || "Player"} wins the pot (everyone else folded).`);
+      }
+
+      async function advanceRound(state) {
+        state.bets = Array(poker.order.length).fill(0);
+        state.currentBet = 0;
+        state.acted = [];
+        if (state.round === 3) {
+          await finishShowdown(state);
+          return;
+        }
+        const add = state.round === 0 ? 3 : 1;
+        for (let n = 0; n < add; n += 1) {
+          const position = poker.order.length * 2 + state.board.length;
+          const card = await requestWithRetry(position);
+          state.board.push(card.card);
+          const boardIndex = state.board.length - 1;
+          reveal(boardCards[boardIndex], card.card);
+          revealedPositions.add(position);
+        }
+        state.round += 1;
+        let next = (Number(poker.order.indexOf(state.button)) + 1) % poker.order.length;
+        while (state.folded[next]) next = (next + 1) % poker.order.length;
+        state.currentPlayer = poker.order[next];
+        publishNext(state, ["Pre-flop","Flop","Turn","River"][state.round]);
+        addActionLog(`${["Pre-flop","Flop","Turn","River"][state.round]} begins · board: ${state.board.join(" ")}`);
+      }
+
+      async function finishShowdown(state) {
+        state.phase = "showdown";
+        state.currentPlayer = null;
+        poker.openShowdown();
+        publishNext(state, "Showdown · every peer is revealing active hands");
+        const hands = {};
+        for (let i = 0; i < poker.order.length; i += 1) {
+          if (state.folded[i]) continue;
+          hands[poker.order[i]] = [];
+          for (let slot = 0; slot < 2; slot += 1) {
+            const position = i + slot * poker.order.length;
+            const card = await poker.requestCard(position, { revealAtShowdown:true });
+            hands[poker.order[i]].push(card.card);
+          }
+        }
+        state.hands = hands;
+        const rankings = Object.entries(hands).map(([id, cards]) => ({ id, score: bestHand(cards.concat(state.board)) }));
+        rankings.sort((a, b) => compareScores(b.score, a.score));
+        const winners = rankings.filter((entry) => compareScores(entry.score, rankings[0].score) === 0).map((entry) => entry.id);
+        const share = Math.floor(state.pot / winners.length);
+        const remainder = state.pot - share * winners.length;
+        winners.forEach((id, index) => {
+          state.stacks[poker.order.indexOf(id)] += share + (index === 0 ? remainder : 0);
+        });
+        state.winners = winners;
+        state.phase = "finished";
+        publishNext(state, `${winners.map((id) => connectionManager.peerNames[id] || `Player ${poker.order.indexOf(id) + 1}`).join(" and ")} win${winners.length > 1 ? "" : "s"} · ${share} chips each.`);
+        addActionLog(`Showdown · ${winners.map(playerLabel).join(" and ")} win${winners.length > 1 ? "" : "s"} (${share} chips each)`);
+      }
+
+      function parseRank(card) {
+        const match = /^(10|[2-9AJQK])(.*)$/u.exec(card);
+        if (!match) throw new Error(`Invalid card: ${card}`);
+        return { value:"23456789TJQKA".indexOf(match[1] === "10" ? "T" : match[1]) + 2, suit:match[2] };
+      }
+      function fiveCardScore(cards) {
+        const parsed = cards.map(parseRank);
+        const values = parsed.map((card) => card.value).sort((a,b) => b-a);
+        const counts = new Map();
+        values.forEach((value) => counts.set(value, (counts.get(value) || 0) + 1));
+        const groups = [...counts].map(([value,count]) => ({value,count})).sort((a,b) => b.count-a.count || b.value-a.value);
+        const flush = parsed.every((card) => card.suit === parsed[0].suit);
+        const unique = [...new Set(values)];
+        if (unique.includes(14)) unique.push(1);
+        let straight = 0;
+        for (let i=0; i<=unique.length-5; i+=1) if (unique[i]-unique[i+4] === 4) { straight=unique[i]; break; }
+        if (flush && straight) return [8,straight];
+        if (groups[0].count===4) return [7,groups[0].value,groups[1].value];
+        if (groups[0].count===3 && groups[1].count===2) return [6,groups[0].value,groups[1].value];
+        if (flush) return [5,...values];
+        if (straight) return [4,straight];
+        if (groups[0].count===3) return [3,groups[0].value,...groups.slice(1).map((g)=>g.value)];
+        if (groups[0].count===2 && groups[1].count===2) return [2,groups[0].value,groups[1].value,groups[2].value];
+        if (groups[0].count===2) return [1,groups[0].value,...groups.slice(1).map((g)=>g.value)];
+        return [0,...values];
+      }
+      function compareScores(a,b) {
+        for (let i=0; i<Math.max(a.length,b.length); i+=1) if ((a[i]||0)!==(b[i]||0)) return (a[i]||0)-(b[i]||0);
+        return 0;
+      }
+      function bestHand(cards) {
+        let best = null;
+        for (let a=0; a<cards.length-4; a+=1) for (let b=a+1; b<cards.length-3; b+=1)
+          for (let c=b+1; c<cards.length-2; c+=1) for (let d=c+1; d<cards.length-1; d+=1)
+            for (let e=d+1; e<cards.length; e+=1) {
+              const score = fiveCardScore([cards[a],cards[b],cards[c],cards[d],cards[e]]);
+              if (!best || compareScores(score,best)>0) best=score;
+            }
+        return best;
+      }
+
+      function renderGameState(state) {
+        if (!state || state.revision < lastGameRevision) return;
+        lastGameRevision = state.revision;
+        $("gameInfo").textContent = `${state.message || ""} · Pot ${state.pot}`;
+        const turn = $("turnIndicator");
+        turn.classList.toggle("your-turn", state.phase === "betting" && state.currentPlayer === connectionManager.id);
+        turn.textContent = state.phase === "betting"
+          ? (state.currentPlayer === connectionManager.id ? "Your turn — choose an action" : `${playerLabel(state.currentPlayer)} is taking their turn`)
+          : state.phase === "showdown" ? "Showdown — revealing active hands" : "Hand complete";
+        $("gameControls").hidden = state.phase !== "betting";
+        const myTurn = state.phase === "betting" && state.currentPlayer === connectionManager.id;
+        for (const button of $("gameControls").querySelectorAll("button")) button.disabled = !myTurn;
+        state.bets.forEach((bet, index) => {
+          const heading = $("seats").children[index]?.querySelector("h3");
+          if (!heading) return;
+          const peerId = poker.order[index];
+          heading.querySelector("small")?.remove();
+          const info = document.createElement("small");
+          info.textContent = ` · ${state.stacks[index]} chips · bet ${bet}${state.folded[index] ? " · folded" : ""}`;
+          heading.append(info);
+        });
+        if (Array.isArray(state.board)) state.board.forEach((card, index) => {
+          if (card && boardCards[index] && !revealedPositions.has(poker.order.length * 2 + index)) {
+            reveal(boardCards[index], card);
+            revealedPositions.add(poker.order.length * 2 + index);
+          }
+        });
+        if (state.hands) Object.entries(state.hands).forEach(([peerId, cards]) => {
+          const index = poker.order.indexOf(peerId);
+          cards.forEach((card, slot) => reveal(seatCards[index][slot], card));
+        });
+        if (Array.isArray(state.winners)) state.winners.forEach((peerId) => {
+          const seat = $("seats").children[poker.order.indexOf(peerId)];
+          if (seat) seat.classList.add("me");
+        });
+        if (state.phase === "finished") {
+          if (connectionManager.id === poker.order[0]) poker.nextHandReady.add(connectionManager.id);
+          else poker.notifyNextHandReady(state.revision);
+        }
+        updateNextHandControls();
+      }
+
+      setInterval(() => {
+        try {
+          renderLobby();
+          if (engine.order && !tableBuilt) {
+            if (!poker.order) poker.setPlayers(engine.order);
+            buildTable();
+            setStatus("Shuffling and encrypting the deck…");
+          }
+          if (engine.deckReady && tableBuilt && !waitingForNewDeck && !drawingStarted && !drawn) {
+            drawingStarted = true;
+            setStatus("Deck encrypted by every player. Drawing your cards…");
+            setTimeout(draw, DRAW_START_DELAY_MS);
+          }
+          updateControls();
+        } catch (error) {
+          setStatus(`Something went wrong: ${error.message || error}`);
+        }
+      }, 250);
+    })();
+  </script>
+</body>
+</html>

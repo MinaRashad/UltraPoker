@@ -10,6 +10,7 @@ class PeerConnectionManager {
     this.peer_ids = [];
     /** @type {Record<string, {send: (data: string) => void}>} */
     this.peerConnections = {};
+    this.peerConnectionDirections = {};
     /** @type {Record<string, string>} */
     this.peerNames = {};
     /** @type {Record<string, number>} */
@@ -51,24 +52,7 @@ class PeerConnectionManager {
         conn.close()
         return
       }
-      const peer_id = conn.peer;
-      this.peer_ids.push(peer_id);
-      this.peerConnections[peer_id] = conn;
-      this.lastSeen[peer_id] = Date.now();  
-      this.logMessage("INFO", `Connected to peer ${peer_id}`, "System");
-
-      // set up event listener for incoming messages from this peer
-      conn.on('data', (data) => {
-        console.log(`Received message from ${peer_id}:`, data);
-        this.receiveMessage({...data, from: peer_id});
-      });
-
-      conn.on('open', () => {
-        
-        this.relayPeers();
-
-        this.sendName(peer_id, this.name);
-      })
+      this.registerPeerConnection(conn, "incoming");
     });
     this.peer.on('disconnected', () => {
       this.logMessage("INFO", "Peer disconnected", "System");
@@ -102,36 +86,65 @@ class PeerConnectionManager {
    * @param {string} peer_id
    * @returns {void}
    */
-  connectToPeer(peer_id) {
-    if (this.peer_ids.includes(peer_id)) {
-      this.logMessage("INFO", `Already connected to peer ${peer_id}`, "System");
-      return;
-    }
-    this.peer_ids.push(peer_id);
+  connectToPeer(peer_id, { force = false } = {}) {
+    if (!peer_id || peer_id === this.id) return;
+    const preferredDirection = this.id < peer_id ? "outgoing" : "incoming";
+    const existing = this.peerConnections[peer_id];
+    if (existing && this.peerConnectionDirections[peer_id] === preferredDirection) return;
+    const initialRoomConnection = this.leader === null && this.peer_ids.length === 0 && !existing;
+    if (!force && !initialRoomConnection && preferredDirection !== "outgoing") return;
 
     const conn = this.peer.connect(peer_id);
-    this.peerConnections[peer_id] = conn;
-    this.lastSeen[peer_id] = Date.now();
-    this.logMessage("INFO", `Connected to peer ${peer_id}`, "System");
-    
+    this.registerPeerConnection(conn, "outgoing");
 
-    // set up event listener for incoming messages from this peer
-    conn.on('data', (data) => {
-      console.log(`Received message from ${peer_id}:`, data);
-      this.receiveMessage({...data, from: peer_id});
-    });
-
-    conn.on('open', () => {
-      // send our name to the new peer
-      this.sendName(peer_id, this.name);
-    })
-
-    // Guests connect to the room host first, so this identifies that host as leader.
-    // This is only a simple initial leader choice; it does not elect a replacement.
-    if (this.leader === null) {
+    // Guests explicitly connect to the room owner's shared ID.
+    if ((force || initialRoomConnection) && this.leader === null) {
       this.leader = peer_id;
       this.logMessage("INFO", `Set leader to ${peer_id}`, "System");
     }
+  }
+
+  /** Keep exactly one deterministic, bidirectional PeerJS connection per peer. */
+  registerPeerConnection(conn, direction) {
+    const peer_id = conn.peer;
+    const preferredDirection = this.id < peer_id ? "outgoing" : "incoming";
+    const previous = this.peerConnections[peer_id];
+    const previousDirection = this.peerConnectionDirections[peer_id];
+    if (previous && previous !== conn && previous.open) {
+      if (previousDirection === preferredDirection || direction !== preferredDirection) {
+        conn.close();
+        return;
+      }
+      previous.close();
+    }
+    if (previous && previous !== conn && !previous.open) previous.close();
+
+    if (!this.peer_ids.includes(peer_id)) this.peer_ids.push(peer_id);
+    this.peerConnections[peer_id] = conn;
+    this.peerConnectionDirections[peer_id] = direction;
+    this.lastSeen[peer_id] = Date.now();
+    this.logMessage("INFO", `Connected to peer ${peer_id}`, "System");
+
+    conn.on('data', (data) => {
+      if (this.peerConnections[peer_id] !== conn) return;
+      this.receiveMessage({...data, from: peer_id});
+    });
+    conn.on('open', () => {
+      if (this.peerConnections[peer_id] !== conn) return;
+      if (direction === "incoming") this.relayPeers();
+      this.sendName(peer_id, this.name);
+      // If an incoming connection arrived before the preferred initiator ran,
+      // establish the canonical outgoing connection once this peer is known.
+      if (direction !== preferredDirection && preferredDirection === "outgoing") {
+        this.connectToPeer(peer_id);
+      }
+    });
+    conn.on('close', () => {
+      if (this.peerConnections[peer_id] !== conn) return;
+      delete this.peerConnections[peer_id];
+      delete this.peerConnectionDirections[peer_id];
+      this.peer_ids = this.peer_ids.filter((id) => id !== peer_id);
+    });
   }
 
   /**
@@ -295,8 +308,8 @@ class PeerConnectionManager {
    * @returns {void}
    */
   heartbeat(peer_id) {
-    this.peerConnections[peer_id]
-            .send({type: "heartbeat"});
+    const connection = this.peerConnections[peer_id];
+    if (connection && connection.open) connection.send({type: "heartbeat"});
   }
 
   /**
@@ -304,9 +317,10 @@ class PeerConnectionManager {
    * @returns {void}
    */
   relayPeers() {
-    for (const peer_id of this.peer_ids) {
-      this.peerConnections[peer_id]
-            .send({type: "peers", peers: this.peer_ids, names: this.peerNames});
+    for (const peer_id of new Set(this.peer_ids)) {
+      const connection = this.peerConnections[peer_id];
+      if (!connection || !connection.open) continue;
+      connection.send({type: "peers", peers: [...new Set(this.peer_ids)], names: this.peerNames});
     }
   }
 
