@@ -1305,8 +1305,14 @@
       }
 
       function drainActions() {
-        if (gameBusy || !poker.gameState) return;
-        const action = pendingActions.get(poker.gameState.revision + 1);
+        const state = poker.gameState;
+        if (gameBusy || !state) return;
+        let action = pendingActions.get(state.revision + 1);
+        if (!action && state.phase === "betting" && !state.dealing && poker.departed.has(state.currentPlayer)) {
+          // A player who left folds when their turn comes. Every peer folds them
+          // at the same point in the action sequence, so the replays agree.
+          action = { playerId: state.currentPlayer, move: "fold", revision: state.revision + 1, departed: true };
+        }
         if (!action) return;
         pendingActions.delete(action.revision);
         gameBusy = true;
@@ -1314,7 +1320,7 @@
           .finally(() => { gameBusy = false; drainActions(); });
       }
 
-      async function applyPlayerAction({ playerId, move, revision }) {
+      async function applyPlayerAction({ playerId, move, revision, departed = false }) {
         const state = poker.gameState;
         const index = poker.order.indexOf(playerId);
         if (!state || state.phase !== "betting" || state.currentPlayer !== playerId || index < 0 ||
@@ -1325,8 +1331,8 @@
         let text;
         if (move === "fold") {
           state.folded[index] = true;
-          text = "Folded";
-          addLog(`${who(playerId)} ${verb(playerId, "fold", "folds")}`, "fold");
+          text = departed ? "Left · folded" : "Folded";
+          addLog(`${who(playerId)} ${departed ? "left, so their hand is folded" : verb(playerId, "fold", "folds")}`, "fold");
         } else if (move === "check") {
           text = "Checked";
           addLog(`${who(playerId)} ${verb(playerId, "check", "checks")}`, "check");
@@ -1352,7 +1358,11 @@
         state.revision = revision;
 
         const alive = poker.order.map((_, i) => i).filter((i) => !state.folded[i]);
-        if (alive.length === 1) {
+        const present = alive.filter((i) => !poker.departed.has(poker.order[i]));
+        if (present.length === 1) {
+          // Everyone else folded or left.
+          settleUncontested(state, present[0]);
+        } else if (alive.length === 1) {
           settleUncontested(state, alive[0]);
         } else if (bettingDone(state)) {
           broadcastState(state);
@@ -1407,8 +1417,50 @@
         state.currentPlayer = null;
         state.results = { type: "uncontested", winners: [winnerId], amount };
         state.pot = 0;
-        addLog(`${who(winnerId)} ${verb(winnerId, "win", "wins")} ${amount} · everyone else folded`, "win");
+        addLog(`${who(winnerId)} ${verb(winnerId, "win", "wins")} ${amount} · everyone else folded or left`, "win");
         broadcastState(state);
+      }
+
+      /** The hand cannot continue: show why. Bets are void; chips reset next hand anyway. */
+      function cancelCurrentHand(reason) {
+        if (!poker.order) return;
+        if (!gameStarted) {
+          // Count the hand on every peer, so the dealer button keeps in step.
+          gameStarted = true;
+          handNumber += 1;
+        }
+        const count = poker.order.length;
+        const state = poker.gameState || {
+          revision: 0, round: 0, hand: handNumber, bets: Array(count).fill(0),
+          stacks: Array(count).fill(START_STACK), folded: Array(count).fill(false),
+          lastAction: Array(count).fill(""), currentBet: 0, acted: [], board: [], hands: null,
+          button: null, smallBlind: -1, bigBlind: -1,
+        };
+        if (state.phase === "finished") return;
+        state.phase = "finished";
+        state.currentPlayer = null;
+        state.dealing = false;
+        state.pot = 0;
+        state.results = { type: "cancelled", winners: [], amount: 0, reason };
+        addLog(`Hand cancelled: ${reason}`, "sys");
+        broadcastState(state);
+      }
+
+      /** A player the table agreed has left. */
+      function handleDeparture(peerId) {
+        addLog(`${nameOf(peerId)} left the table`, "sys");
+        toast(`${nameOf(peerId)} left the table`);
+        const state = poker.gameState;
+        if (state && !gameBusy && (state.phase === "betting")) {
+          const present = poker.order.map((_, i) => i)
+            .filter((i) => !state.folded[i] && !poker.departed.has(poker.order[i]));
+          if (present.length === 1) {
+            settleUncontested(state, present[0]);
+            return;
+          }
+        }
+        drainActions();
+        if (state) renderGameState(state);
       }
 
       async function finishShowdown(state) {
@@ -1418,7 +1470,18 @@
         state.hands = {};
         broadcastState(state);
 
-        const active = poker.order.map((_, i) => i).filter((i) => !state.folded[i]);
+        // A player who left cannot show their cards, so they forfeit. Wait for
+        // the table to agree on anyone who is unreachable before deciding.
+        for (const i of poker.order.map((_, i) => i).filter((i) => !state.folded[i] && i !== myIndex)) {
+          const peerId = poker.order[i];
+          if (!isOpen(peerId)) await poker.waitFor(() => poker.departed.has(peerId), Poker.DEPARTURE_WAIT_MS);
+        }
+        const active = poker.order.map((_, i) => i)
+          .filter((i) => !state.folded[i] && !poker.departed.has(poker.order[i]));
+        if (active.length === 1) {
+          settleUncontested(state, active[0]);
+          return;
+        }
         for (const i of active) {
           const peerId = poker.order[i];
           const hole = [];
@@ -1562,7 +1625,8 @@
           if (i === state.smallBlind && state.round === 0 && state.phase === "betting") badges.push(badge("SB", "blind"));
           if (i === state.bigBlind && state.round === 0 && state.phase === "betting") badges.push(badge("BB", "blind"));
           if (!state.folded[i] && state.stacks[i] === 0) badges.push(badge("All-in", "allin"));
-          if (peerId !== me() && !isOpen(peerId)) badges.push(badge("Offline", "off"));
+          if (poker.departed.has(peerId)) badges.push(badge("Left", "off"));
+          else if (peerId !== me() && !isOpen(peerId)) badges.push(badge("Offline", "off"));
           seat.badges.replaceChildren(...badges);
           const thinking = state.phase === "betting" && state.currentPlayer === peerId;
           seat.action.textContent = thinking ? (peerId === me() ? "Your move" : "Thinking") : state.lastAction[i];
@@ -1605,10 +1669,9 @@
           const resultKey = `${state.hand}`;
           if (resultKey !== lastResultKey) {
             lastResultKey = resultKey;
-            play("win", winners.has(me()) ? 0.9 : 0.45);
+            if (results?.type !== "cancelled") play("win", winners.has(me()) ? 0.9 : 0.45);
           }
-          if (me() === poker.order[0]) poker.nextHandReady.add(me());
-          else poker.notifyNextHandReady(state.revision);
+          poker.notifyNextHandReady();
         }
       }
 
@@ -1640,6 +1703,8 @@
           }
         } else if (state.phase === "showdown") {
           setBanner("Showdown", "Players still in the hand reveal their cards…", { street: 5 });
+        } else if (state.results?.type === "cancelled") {
+          setBanner("Hand cancelled", state.results.reason, { street: -1 });
         } else if (state.results) {
           const r = state.results;
           const iWon = r.winners.includes(me());
@@ -1676,14 +1741,16 @@
       function renderResult(state) {
         const r = state.results;
         const panel = $("result");
-        const key = `${state.hand}:${poker.nextHandReady.size}:${isLeader}`;
+        const key = `${state.hand}:${poker.nextHandReady.size}:${poker.leaderId}:${poker.liveOrder.length}`;
         if (panel.dataset.key === key) return;
         panel.dataset.key = key;
         panel.replaceChildren();
 
         const title = document.createElement("div");
         title.className = "result-title";
-        if (r.winners.length > 1) {
+        if (r.type === "cancelled") {
+          title.textContent = "Hand cancelled";
+        } else if (r.winners.length > 1) {
           title.innerHTML = `Split pot · <span class="amount">${r.share} each</span>`;
         } else {
           title.textContent = `🏆 ${who(r.winners[0])} ${verb(r.winners[0], "win", "wins")} `;
@@ -1694,10 +1761,15 @@
         }
         panel.append(title);
 
-        if (r.type === "uncontested") {
+        if (r.type === "cancelled") {
           const why = document.createElement("p");
           why.className = "result-why";
-          why.textContent = `Everyone else folded, so ${r.winners[0] === me() ? "you take" : `${nameOf(r.winners[0])} takes`} the pot without showing any cards.`;
+          why.textContent = `${r.reason} No chips change hands.`;
+          panel.append(why);
+        } else if (r.type === "uncontested") {
+          const why = document.createElement("p");
+          why.className = "result-why";
+          why.textContent = `Everyone else folded${poker.departed.size ? " or left" : ""}, so ${r.winners[0] === me() ? "you take" : `${nameOf(r.winners[0])} takes`} the pot without showing any cards.`;
           panel.append(why);
         } else {
           const top = r.entries[0];
@@ -1731,10 +1803,14 @@
 
         const next = document.createElement("div");
         next.className = "next-row";
-        if (isLeader) {
-          const ready = poker.order.filter((id) => poker.nextHandReady.has(id)).length;
-          const everyoneReady = ready === poker.order.length &&
-            poker.order.every((id) => id === me() || isOpen(id));
+        const live = poker.liveOrder;
+        if (live.length < 2) {
+          const note = document.createElement("p");
+          note.textContent = "Everyone else has left the table.";
+          next.append(note);
+        } else if (poker.leaderId === me()) {
+          const ready = live.filter((id) => id === me() || poker.nextHandReady.has(id)).length;
+          const everyoneReady = ready === live.length && live.every((id) => id === me() || isOpen(id));
           const button = document.createElement("button");
           button.className = "btn primary block";
           button.type = "button";
@@ -1742,11 +1818,11 @@
           button.disabled = !everyoneReady;
           button.addEventListener("click", startNextHand);
           const note = document.createElement("p");
-          note.textContent = everyoneReady ? "Everyone is ready. Chips reset to 100 each hand." : `Waiting for players to finish the hand (${ready}/${poker.order.length} ready)…`;
+          note.textContent = everyoneReady ? "Everyone is ready. Chips reset to 100 each hand." : `Waiting for players to finish the hand (${ready}/${live.length} ready)…`;
           next.append(button, note);
         } else {
           const note = document.createElement("p");
-          note.textContent = "Waiting for the host to deal the next hand.";
+          note.textContent = `Waiting for ${nameOf(poker.leaderId)} (host) to deal the next hand.`;
           next.append(note);
         }
         panel.append(next);
@@ -1754,8 +1830,8 @@
 
       async function startNextHand() {
         try {
-          const order = [...poker.order];
-          poker.beginNextHand();
+          // Players who left are dropped; everyone else keeps their seat order.
+          const order = poker.beginNextHand();
           await engine.startDeckCeremony(order);
         } catch (error) {
           toast(`Could not deal: ${error.message || error}`);
@@ -1782,6 +1858,15 @@
       poker.onChatMessage = ({ peerId, text }) => appendChatMessage(peerId, text);
       poker.onNextHandReady = () => { if (poker.gameState) renderResult(poker.gameState); };
       poker.onNewHand = resetForNextHand;
+      poker.onPlayerDeparted = handleDeparture;
+      poker.onHandCancelled = (reason) => { cancelCurrentHand(reason); toast("Hand cancelled"); };
+      poker.onLeaderChanged = (leaderId) => {
+        if (!leaderId) return;
+        addLog(`${who(leaderId)} ${verb(leaderId, "are", "is")} now the host`, "sys");
+        if (leaderId === me()) toast("You are now the host");
+        poker.notifyNextHandReady();
+        if (poker.gameState?.phase === "finished") renderResult(poker.gameState);
+      };
       poker.onPlayerAction = (action) => {
         if (poker.gameState && action.revision <= poker.gameState.revision) return;
         if (pendingActions.has(action.revision)) return;
@@ -1789,6 +1874,8 @@
         drainActions();
       };
       engine.onDeckStage = ({ stage }) => {
+        // A new deck may seat fewer players: rebuild the table for its order.
+        if (stage === "new-deck") tableBuilt = false;
         if (stage === "after-shuffle") { ceremony.shuffled = true; play("shuffle", 0.6); }
         if (stage === "after-lock") ceremony.locked = true;
         if (stage === "fully-encrypted") waitingForNewDeck = false;
@@ -1823,7 +1910,7 @@
             setTimeout(draw, 600);
           }
           if (tableBuilt) {
-            $("peersLabel").textContent = `${poker.order.length} players · ${poker.order.filter((id) => id === me() || isOpen(id)).length} online`;
+            $("peersLabel").textContent = `${poker.liveOrder.length} players · ${poker.liveOrder.filter((id) => id === me() || isOpen(id)).length} online`;
             if (!poker.gameState) renderSeatsIdle();
           }
         } catch (error) {

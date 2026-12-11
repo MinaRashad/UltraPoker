@@ -1,4 +1,7 @@
 class PeerConnectionManager {
+  /** A peer silent this long (three missed heartbeats) is treated as gone. */
+  static PEER_TIMEOUT_MS = 15000;
+
   /**
    * 
    * @param {string|null} name The name of the game
@@ -36,7 +39,9 @@ class PeerConnectionManager {
     this.receivedReliableMessages = new Set();
     // Add a local counter to the sender ID and timestamp to distinguish transfers.
     this.reliableMessageCounter = 0;
-    
+    // Called with a peer ID when its connection is lost (closed, errored or silent).
+    this.peerDisconnectedListeners = [];
+
 
     this.initialize(); // call the initialize method to set up event listeners
   }
@@ -59,13 +64,46 @@ class PeerConnectionManager {
     });
 
 
-    // send heartbeat messages to all connected peers every 5 seconds 
+    // send heartbeat messages to all connected peers every 5 seconds;
+    // a peer silent for three heartbeats is treated as disconnected.
     setInterval(() => {
-      console.log(this.peer_ids)
-      for (const peer_id of this.peer_ids) {
+      const now = Date.now();
+      for (const peer_id of [...this.peer_ids]) {
+        if (now - (this.lastSeen[peer_id] ?? now) > PeerConnectionManager.PEER_TIMEOUT_MS) {
+          this.dropPeer(peer_id, this.peerConnections[peer_id]);
+          continue;
+        }
         this.heartbeat(peer_id);
       }
     }, 5000);
+  }
+
+  /**
+   * Listen for lost peers.
+   * @param {(peer_id: string) => void} listener
+   */
+  onPeerDisconnected(listener) {
+    this.peerDisconnectedListeners.push(listener);
+  }
+
+  /**
+   * Forget a peer whose connection was lost and tell the listeners.
+   * @param {string} peer_id
+   * @param {Object} conn The connection that was lost; ignored if it was already replaced.
+   */
+  dropPeer(peer_id, conn) {
+    if (!conn || this.peerConnections[peer_id] !== conn) return;
+    delete this.peerConnections[peer_id];
+    delete this.peerConnectionDirections[peer_id];
+    this.peer_ids = this.peer_ids.filter((id) => id !== peer_id);
+    try { conn.close(); } catch { /* already closed */ }
+    this.logMessage("INFO", `Lost connection to peer ${peer_id}`, "System");
+    if (this.hasLeftGame) return;
+    for (const listener of this.peerDisconnectedListeners) {
+      try { listener(peer_id); } catch (error) {
+        this.logMessage("ERROR", `Disconnect handler failed: ${error.message || error}`, "System");
+      }
+    }
   }
 
   getPeerId() {
@@ -139,12 +177,8 @@ class PeerConnectionManager {
         this.connectToPeer(peer_id);
       }
     });
-    conn.on('close', () => {
-      if (this.peerConnections[peer_id] !== conn) return;
-      delete this.peerConnections[peer_id];
-      delete this.peerConnectionDirections[peer_id];
-      this.peer_ids = this.peer_ids.filter((id) => id !== peer_id);
-    });
+    conn.on('close', () => this.dropPeer(peer_id, conn));
+    conn.on('error', () => this.dropPeer(peer_id, conn));
   }
 
   /**

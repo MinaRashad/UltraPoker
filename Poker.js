@@ -16,7 +16,7 @@ class Game {
         /** @type {number} */
         this.currentBet = 0;
         /** @type {number} 0: pre-flop, 1: flop, 2: turn, 3: river. */
-        this.round = 0; // 0: Pre-flop, 1: Flop, 2: Turn, 3: River
+        this.round = 0;
     }
 }
 
@@ -28,13 +28,14 @@ class Game {
  * @property {string|null} [ownerId]
  * @property {"private"|"public"} [visibility]
  * @property {number} [dealPosition]
+ * @property {string} [keyOf] Whose card key is requested; defaults to the receiver.
  * @property {number} [key]
+ * @property {number} [share]
+ * @property {string} [peerId]
  */
 
 /**
- * A request to one peer for its card key at one deal position.
- * @typedef {Object} CardKeyRequest
- * @property {string} peerId
+ * @typedef {Object} CardRequest
  * @property {string} deckId
  * @property {number} dealPosition
  * @property {string|null} ownerId
@@ -51,11 +52,12 @@ class Game {
  */
 
 /**
- * @typedef {Object} PendingCardRequest
+ * @typedef {Object} PendingRequest
  * @property {string} peerId
  * @property {string} deckId
  * @property {number} dealPosition
- * @property {(key: number) => void} resolve
+ * @property {string} expects Response action this request waits for.
+ * @property {(message: PokerMessage) => void} resolve
  * @property {(error: Error) => void} reject
  * @property {ReturnType<typeof setTimeout>} timer
  */
@@ -67,9 +69,18 @@ class Game {
  * @property {(gameName: string, handler: (message: PokerMessage, from: string) => void|Promise<void>) => void} registerGameHandler
  * @property {(peerId: string, gameName: string, payload: Object) => void} sendGameMessage
  * @property {(reason: string) => void} leaveGame
+ * @property {(listener: (peerId: string) => void) => void} [onPeerDisconnected]
+ * @property {Record<string, {open: boolean}>} [peerConnections]
  */
 
 class Poker extends Game {
+    /** How long to wait for a request to be answered. */
+    static REQUEST_TIMEOUT_MS = 10000;
+    /** How long to wait for the table to agree that an unreachable player has left. */
+    static DEPARTURE_WAIT_MS = 20000;
+    /** Community cards in Texas Hold'em; their keys are backed up with key shares. */
+    static BOARD_CARDS = 5;
+
     /**
      * Connect game-level rules to the transport and generic deck engine.
      * @param {PokerConnectionManager} connectionManager
@@ -81,12 +92,12 @@ class Poker extends Game {
         this.connectionManager = connectionManager;
         /** @type {P2PEngine} */
         this.engine = engine;
-        /** @type {string[]|null} */
+        /** @type {string[]|null} Seat order of the current deck; never reordered. */
         this.order = null;
-        /** @type {Map<string, PendingCardRequest>} */
-        this.pendingCardRequests = new Map();
+        /** @type {Map<string, PendingRequest>} */
+        this.pendingRequests = new Map();
         /** @type {number} */
-        this.cardRequestCounter = 0;
+        this.requestCounter = 0;
         /** @type {boolean} */
         this.hasLeftGame = false;
         /** @type {boolean} This peer has reached the showdown in the shared action sequence. */
@@ -98,18 +109,47 @@ class Poker extends Game {
         this.onChatMessage = null;
         this.onNextHandReady = null;
         this.onNewHand = null;
+        /** @type {((peerId: string) => void)|null} A player was agreed to have left. */
+        this.onPlayerDeparted = null;
+        /** @type {((leaderId: string|null) => void)|null} The leader left; another player took over. */
+        this.onLeaderChanged = null;
+        /** @type {((reason: string) => void)|null} The current hand cannot continue. */
+        this.onHandCancelled = null;
         this.nextHandReady = new Set();
-        this.nextHandReadyRevision = null;
+        /** @type {string|null} Leader and deck this peer last reported ready to. */
+        this.nextHandReadySentTo = null;
         this.chatMessageCounter = 0;
         this.receivedChatMessages = new Set();
         /** @type {((entry: Object) => void)|null} */
         this.onCardLog = null;
 
+        // Per-deck state for surviving players who leave mid-hand.
+        /** @type {Set<string>} Players the table agreed have left this deck. */
+        this.departed = new Set();
+        /** @type {Map<string, Set<string>>} Suspected player → players who lost them. */
+        this.leaveVotes = new Map();
+        /** @type {Map<string, Record<number, number>>} Key owner → position → my share of their key. */
+        this.keyShares = new Map();
+        /** @type {Map<number, number[]>} My hole-card position → every player's key, in seat order. */
+        this.heldKeys = new Map();
+        /** @type {Map<string, number>} "player:position" → key rebuilt for a departed player. */
+        this.recoveredKeys = new Map();
+        /** @type {string|null} Deck ID of a cancelled hand. */
+        this.cancelledDeckId = null;
+        /** @type {boolean} A new hand was announced but its deck has not arrived. */
+        this.awaitingDeck = false;
+        /** @type {Set<() => void>} Callbacks re-checked whenever a departure is confirmed. */
+        this.departureWaiters = new Set();
+
         engine.attachConnectionManager(connectionManager);
+        engine.addDeckListener(({ stage }) => this.handleDeckStage(stage));
         connectionManager.registerGameHandler("Poker", (message, from) =>
             this.receiveGameMessage(message, from)
         );
+        connectionManager.onPeerDisconnected?.((peerId) => this.reportDisconnect(peerId));
     }
+
+    // ------------------------------------------------------------------ table
 
     /**
      * Set the shared dealing order and ensure it agrees with the deck ceremony.
@@ -126,14 +166,103 @@ class Poker extends Game {
         this.players = [...order];
     }
 
+    /** @returns {string} */
+    get me() {
+        return this.connectionManager.id;
+    }
+
+    /** Players still at the table, in seat order. @returns {string[]} */
+    get liveOrder() {
+        return this.order ? this.order.filter((peerId) => !this.departed.has(peerId)) : [];
+    }
+
+    /**
+     * The leader starts each deck ceremony and the next hand. It is simply the
+     * first seat still at the table, so when the leader leaves every peer
+     * agrees on the successor without a message, and the seat order is kept.
+     * @returns {string|null}
+     */
+    get leaderId() {
+        return this.liveOrder[0] ?? null;
+    }
+
+    /**
+     * Shares needed to rebuild a key: a majority of the seats this deck was
+     * dealt to, n // 2 + 1.
+     * @returns {number}
+     */
+    get threshold() {
+        return this.order ? Math.floor(this.order.length / 2) + 1 : Infinity;
+    }
+
+    /** Deal positions of the community cards. @returns {number[]} */
+    boardPositions() {
+        const start = this.order.length * 2;
+        const count = Math.max(0, Math.min(Poker.BOARD_CARDS, this.engine.cardDefinitions.length - start));
+        return Array.from({ length: count }, (_, index) => start + index);
+    }
+
+    /** @param {string} peerId @returns {boolean} */
+    isConnected(peerId) {
+        const connections = this.connectionManager.peerConnections;
+        return !connections || Boolean(connections[peerId]?.open);
+    }
+
+    /**
+     * Send a Poker message, ignoring peers that are no longer reachable.
+     * @returns {boolean} Whether the message was handed to the transport.
+     */
+    sendTo(peerId, payload) {
+        try {
+            this.connectionManager.sendGameMessage(peerId, "Poker", payload);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Send a Poker message to every other player still at the table. */
+    broadcast(payload) {
+        for (const peerId of this.liveOrder) {
+            if (peerId !== this.me) this.sendTo(peerId, payload);
+        }
+    }
+
+    /**
+     * React to the engine: a new deck means a new seat order and fresh
+     * per-deck state; a finished deck means it is time to hand out key shares.
+     * @param {string} stage
+     * @returns {void}
+     */
+    handleDeckStage(stage) {
+        if (stage === "new-deck") {
+            this.order = [...this.engine.order];
+            this.players = [...this.engine.order];
+            this.departed.clear();
+            this.leaveVotes.clear();
+            this.keyShares.clear();
+            this.heldKeys.clear();
+            this.recoveredKeys.clear();
+            this.cancelledDeckId = null;
+            this.awaitingDeck = false;
+            // Someone already unreachable would stall the new ceremony: vote again.
+            for (const peerId of this.order) {
+                if (peerId !== this.me && !this.isConnected(peerId)) this.reportDisconnect(peerId);
+            }
+        } else if (stage === "fully-encrypted") {
+            this.distributeKeyShares();
+        }
+    }
+
     /** Open this peer's reveal gate after replay reaches showdown. */
     openShowdown() {
         this.showdownOpen = true;
     }
 
-    /** Only live players' hole cards become public, and only during showdown. */
+    /** Only hole cards of players still in the hand become public, and only during showdown. */
     canRevealAtShowdown(ownerId) {
-        if (!this.showdownOpen || !this.order || this.gameState?.phase !== "showdown") {
+        if (!this.showdownOpen || !this.order || this.gameState?.phase !== "showdown" ||
+            this.departed.has(ownerId)) {
             return false;
         }
         const ownerIndex = this.order.indexOf(ownerId);
@@ -141,59 +270,65 @@ class Poker extends Game {
             this.gameState.folded[ownerIndex] === false;
     }
 
-    /** Tell the room owner this peer has finished resolving the current hand. */
-    notifyNextHandReady(revision) {
-        if (!this.order || this.connectionManager.id === this.order[0] ||
-            this.gameState?.phase !== "finished" || this.gameState.revision !== revision ||
-            this.nextHandReadyRevision === revision) return;
-        this.nextHandReadyRevision = revision;
-        this.connectionManager.sendGameMessage(this.order[0], "Poker", {
-            action: "next_hand_ready", revision,
-        });
+    // -------------------------------------------------------------- next hand
+
+    /**
+     * Tell the leader this peer has finished resolving the current hand.
+     * Sent again if the leader changes.
+     * @returns {void}
+     */
+    notifyNextHandReady() {
+        const leader = this.leaderId;
+        const deckId = this.engine.deckId;
+        const target = `${leader}:${deckId}`;
+        if (!leader || leader === this.me || this.gameState?.phase !== "finished" ||
+            this.nextHandReadySentTo === target) return;
+        if (this.sendTo(leader, { action: "next_hand_ready", deckId })) {
+            this.nextHandReadySentTo = target;
+        }
     }
 
-    /** Start the next deck ceremony after every peer has resolved the hand. */
+    /**
+     * Start the next hand once every remaining player is ready. Returns the
+     * new seat order (players who left are dropped, the rest keep their order)
+     * for the leader to start the next deck ceremony with.
+     * @returns {string[]}
+     */
     beginNextHand() {
-        if (!this.order || this.connectionManager.id !== this.order[0] ||
-            this.gameState?.phase !== "finished" ||
-            !this.order.every((peerId) => this.nextHandReady.has(peerId))) {
+        const order = this.liveOrder;
+        if (this.leaderId !== this.me || this.gameState?.phase !== "finished" ||
+            !order.every((peerId) => peerId === this.me || this.nextHandReady.has(peerId))) {
             throw new Error("Wait until every player is ready for the next hand.");
         }
-        for (const peerId of this.order.slice(1)) {
-            this.connectionManager.sendGameMessage(peerId, "Poker", { action: "new_hand" });
+        for (const peerId of order) {
+            if (peerId !== this.me) this.sendTo(peerId, { action: "new_hand" });
         }
         this.resetForNextHand();
+        return order;
     }
 
-    /** Reset local gameplay state after the owner announces a fresh hand. */
+    /** Reset local gameplay state when a fresh hand is announced. */
     resetForNextHand() {
         this.gameState = null;
+        this.awaitingDeck = true;
         this.showdownOpen = false;
         this.nextHandReady.clear();
-        this.nextHandReadyRevision = null;
+        this.nextHandReadySentTo = null;
         if (typeof this.onNewHand === "function") this.onNewHand();
     }
+
+    // ----------------------------------------------------------------- moves
 
     /** Apply this peer's move locally and send the same sequenced move to every peer. */
     submitAction(move, amount = 0) {
         if (!this.order) throw new Error("Poker players have not been set.");
-        if (!this.gameState || this.gameState.currentPlayer !== this.connectionManager.id) {
+        if (!this.gameState || this.gameState.currentPlayer !== this.me) {
             throw new Error("It is not your turn.");
         }
-        const action = {
-            playerId: this.connectionManager.id,
-            move,
-            amount,
-            revision: this.gameState.revision + 1,
-        };
-        for (const peerId of this.order) {
-            if (peerId === this.connectionManager.id) continue;
-            this.connectionManager.sendGameMessage(peerId, "Poker", {
-                action: "player_action", move, amount, revision: action.revision,
-            });
-        }
+        const action = { playerId: this.me, move, amount, revision: this.gameState.revision + 1 };
         // Send the action first so peers process the turn transition before any
         // follow-up requests (notably the simultaneous showdown card reveals).
+        this.broadcast({ action: "player_action", move, amount, revision: action.revision });
         if (typeof this.onPlayerAction === "function") this.onPlayerAction(action);
     }
 
@@ -203,25 +338,28 @@ class Poker extends Game {
         if (!message || message.length > 500) {
             throw new TypeError("Chat messages must contain 1 to 500 characters.");
         }
-        const chatId = `${this.connectionManager.id}-${Date.now()}-${++this.chatMessageCounter}`;
+        const chatId = `${this.me}-${Date.now()}-${++this.chatMessageCounter}`;
+        this.rememberChat(chatId);
+        this.onChatMessage?.({ peerId: this.me, text: message });
+        for (const peerId of new Set(this.connectionManager.peer_ids)) {
+            if (peerId === this.me || !this.connectionManager.peerConnections[peerId]?.open) continue;
+            this.sendTo(peerId, { action: "chat_message", chatId, text: message });
+        }
+    }
+
+    /** @param {string} chatId */
+    rememberChat(chatId) {
         this.receivedChatMessages.add(chatId);
         if (this.receivedChatMessages.size > 500) {
             this.receivedChatMessages.delete(this.receivedChatMessages.values().next().value);
         }
-        this.onChatMessage?.({ peerId: this.connectionManager.id, text: message });
-        for (const peerId of new Set(this.connectionManager.peer_ids)) {
-            if (peerId === this.connectionManager.id ||
-                !this.connectionManager.peerConnections[peerId]?.open) continue;
-            this.connectionManager.sendGameMessage(peerId, "Poker", {
-                action: "chat_message", chatId, text: message,
-            });
-        }
     }
 
+    // ------------------------------------------------------------------ cards
+
     /**
-     * In the prototype's two-round deal, each player's first card is dealt
-     * before the second round begins. Positions after those private cards are
-     * treated as public/community cards.
+     * Each player's first card is dealt before the second round begins.
+     * Positions after those private cards are public/community cards.
      * @param {number} dealPosition
      * @returns {string|null} The owning player ID, or null for a public card.
      */
@@ -230,10 +368,9 @@ class Poker extends Game {
             throw new Error("Poker players have not been set.");
         }
         if (!Number.isInteger(dealPosition) ||
-            dealPosition < 0 || dealPosition >= this.engine.EncryptedDeck.length) {
+            dealPosition < 0 || dealPosition >= this.engine.cardDefinitions.length) {
             throw new RangeError("Card position is outside the encrypted deck.");
         }
-
         const privateCardCount = this.order.length * 2;
         return dealPosition < privateCardCount
             ? this.order[dealPosition % this.order.length]
@@ -241,9 +378,11 @@ class Poker extends Game {
     }
 
     /**
-     * Reveal one card by collecting every peer's card key for its position and
-     * removing them locally. Peers hand out a key only when the requester may
-     * see that card: its owner for a hole card, anyone for a public card.
+     * Reveal one card by collecting every player's card key for its position
+     * and removing them locally. Peers hand out a key only when the requester
+     * may see that card: its owner for a hole card, anyone for a public card.
+     * Keys of players who left are rebuilt from key shares (community cards)
+     * or handed over by the card's owner (hole cards at showdown).
      * @param {number} dealPosition
      * @returns {Promise<DecryptedCard>}
      */
@@ -254,43 +393,147 @@ class Poker extends Game {
         if (!this.engine.deckReady || !this.order) {
             throw new Error("The encrypted deck and player order must be ready.");
         }
+        if (this.cancelledDeckId === this.engine.deckId) {
+            throw new Error("This hand was cancelled.");
+        }
 
         const ownerId = this.getCardOwner(dealPosition);
         if (revealAtShowdown && !this.canRevealAtShowdown(ownerId)) {
             throw new Error("Only active players' cards can be revealed during showdown.");
         }
         const visibility = ownerId === null || revealAtShowdown ? "public" : "private";
-        if (ownerId !== null && !revealAtShowdown && ownerId !== this.connectionManager.id) {
+        if (ownerId !== null && !revealAtShowdown && ownerId !== this.me) {
             throw new Error("You may only request your own private cards.");
         }
 
-        const deckId = this.engine.deckId;
-        try {
-            // The cipher is commutative, so keys can be collected in parallel and
-            // removed in any order.
-            const keys = await Promise.all(this.order.map((peerId) =>
-                peerId === this.connectionManager.id
-                    ? this.engine.getCardKey(dealPosition)
-                    : this.requestKeyFromPeer({ peerId, deckId, dealPosition, ownerId, visibility })
-            ));
-            if (this.engine.deckId !== deckId) {
-                throw new Error("A new deck was dealt while this card was being revealed.");
+        const request = { deckId: this.engine.deckId, dealPosition, ownerId, visibility };
+        let usedRebuiltKey = false;
+        // The cipher is commutative, so keys can be collected in parallel and
+        // removed in any order.
+        const keys = await Promise.all(this.order.map(async (peerId) => {
+            if (peerId === this.me) return this.engine.getCardKey(dealPosition);
+            if (!this.departed.has(peerId)) {
+                try {
+                    return await this.requestKeyFromPeer(peerId, request);
+                } catch (error) {
+                    // Unreachable is not the same as dishonest: wait for the
+                    // table to agree the player has left, then work around them.
+                    if (this.cancelledDeckId === request.deckId ||
+                        !(await this.waitFor(() => this.departed.has(peerId), Poker.DEPARTURE_WAIT_MS))) {
+                        throw error;
+                    }
+                }
             }
-            const cardId = this.engine.revealCard(dealPosition, keys);
-            this.logCardMessage("CARD REVEALED", { dealPosition, visibility });
-            return {
-                cardId,
-                card: this.engine.cardDefinitions[cardId],
-                ownerId,
-                visibility,
-                dealPosition,
-            };
+            usedRebuiltKey = true;
+            return this.keyOfDepartedPlayer(peerId, request);
+        }));
+        if (this.engine.deckId !== request.deckId) {
+            throw new Error("A new deck was dealt while this card was being revealed.");
+        }
+
+        let cardId;
+        try {
+            cardId = this.engine.revealCard(dealPosition, keys);
         } catch (error) {
             const details = error instanceof Error ? error.message : String(error);
+            if (usedRebuiltKey) {
+                // A departed player's key was wrong: their shares or the card
+                // owner were dishonest. The hand cannot continue fairly.
+                this.cancelHand("A rebuilt key for a player who left did not open its card.");
+                throw new Error(`Card decryption failed with a rebuilt key. ${details}`);
+            }
             const reason =
                 `Card decryption failed; leaving the game because this may indicate a dishonest node. ${details}`;
             this.leaveGame(reason);
             throw new Error(reason);
+        }
+        if (ownerId === this.me && !revealAtShowdown) {
+            // Keep every key for my hole cards: if a player leaves, I can still
+            // show these cards at showdown by handing over their key.
+            this.heldKeys.set(dealPosition, keys);
+        }
+        this.logCardMessage("CARD REVEALED", { dealPosition, visibility });
+        return {
+            cardId,
+            card: this.engine.cardDefinitions[cardId],
+            ownerId,
+            visibility,
+            dealPosition,
+        };
+    }
+
+    /**
+     * The key of a player who left, for one card.
+     * @param {string} peerId The departed player.
+     * @param {CardRequest} request
+     * @returns {Promise<number>}
+     */
+    async keyOfDepartedPlayer(peerId, request) {
+        const cacheKey = `${peerId}:${request.dealPosition}`;
+        if (this.recoveredKeys.has(cacheKey)) return this.recoveredKeys.get(cacheKey);
+
+        let key;
+        if (request.ownerId === null) {
+            key = await this.rebuildKey(peerId, request.dealPosition);
+        } else if (request.ownerId === this.me) {
+            const held = this.heldKeys.get(request.dealPosition);
+            if (!held) {
+                this.cancelHand("A player left before everyone had received their cards.");
+                throw new Error("A player left before handing over their key for your card.");
+            }
+            key = held[this.order.indexOf(peerId)];
+        } else {
+            // The owner received this key when they drew the card.
+            key = await this.requestKeyFromPeer(request.ownerId, { ...request, keyOf: peerId });
+        }
+        this.recoveredKeys.set(cacheKey, key);
+        return key;
+    }
+
+    /**
+     * Rebuild a departed player's key for a community card from the shares
+     * the remaining players hold.
+     * @param {string} departedId
+     * @param {number} dealPosition
+     * @returns {Promise<number>}
+     */
+    async rebuildKey(departedId, dealPosition) {
+        const share = (peerId, y) => ({ x: this.order.indexOf(peerId) + 1, y });
+        const holders = this.liveOrder.filter((peerId) => peerId !== this.me && peerId !== departedId);
+        const responses = await Promise.allSettled(holders.map((peerId) =>
+            this.request(peerId, "key_share", {
+                action: "key_share_request",
+                deckId: this.engine.deckId,
+                dealPosition,
+                peerId: departedId,
+            })
+        ));
+        const shares = [];
+        const mine = this.keyShares.get(departedId)?.[dealPosition];
+        if (mine !== undefined) shares.push(share(this.me, mine));
+        responses.forEach((response, index) => {
+            const value = response.status === "fulfilled" ? response.value.share : undefined;
+            if (Number.isInteger(value) && value >= 0 && BigInt(value) < P2PEngine.keySharing.PRIME) {
+                shares.push(share(holders[index], value));
+            }
+        });
+        try {
+            const key = P2PEngine.keySharing.combine(shares, this.threshold);
+            this.logCardMessage("KEY REBUILT", { dealPosition, departedId, shares: shares.length });
+            return key;
+        } catch (error) {
+            this.cancelHand("Not enough players are left to open the remaining cards.");
+            throw error;
+        }
+    }
+
+    /** Hand out my key shares for the community cards to every other player. */
+    distributeKeyShares() {
+        // Two players cannot back each other up: the survivor would hold every share.
+        if (!this.order || this.order.length < 3) return;
+        const shares = this.engine.createKeyShares(this.boardPositions(), this.threshold);
+        for (const [peerId, values] of Object.entries(shares)) {
+            this.sendTo(peerId, { action: "key_shares", deckId: this.engine.deckId, shares: values });
         }
     }
 
@@ -304,57 +547,178 @@ class Poker extends Game {
         this.hasLeftGame = true;
         this.players = [];
         this.order = null;
-
-        for (const pending of this.pendingCardRequests.values()) {
-            clearTimeout(pending.timer);
-            pending.reject(new Error("You have left the game."));
-        }
-        this.pendingCardRequests.clear();
+        this.rejectPending(() => true, "You have left the game.");
         this.connectionManager.leaveGame(reason);
     }
 
-    /**
-     * Ask one peer for its card key at a deal position and resolve when the key
-     * arrives. A timeout rejects the request.
-     * @param {CardKeyRequest} request
-     * @returns {Promise<number>}
-     */
-    requestKeyFromPeer({ peerId, deckId, dealPosition, ownerId, visibility }) {
-        const requestId =
-            `${this.connectionManager.id}-${Date.now()}-${++this.cardRequestCounter}`;
-        const message = {
-            action: "card_key_request", requestId, deckId, dealPosition, ownerId, visibility,
-        };
+    // ---------------------------------------------------------- departures
 
+    /**
+     * This peer lost its connection to a player: vote that they have left.
+     * @param {string} peerId
+     * @returns {void}
+     */
+    reportDisconnect(peerId) {
+        if (this.hasLeftGame || !this.order?.includes(peerId) || peerId === this.me ||
+            this.departed.has(peerId)) return;
+        this.broadcast({ action: "leave_vote", peerId });
+        this.addLeaveVote(peerId, this.me);
+    }
+
+    /**
+     * A player is agreed to have left once a majority of the seats (n // 2 + 1),
+     * or every other remaining player if fewer are left, has lost them.
+     * One peer's lost connection is not enough to drop a player.
+     * @param {string} peerId
+     * @param {string} voter
+     */
+    addLeaveVote(peerId, voter) {
+        if (this.departed.has(peerId)) return;
+        const votes = this.leaveVotes.get(peerId) || new Set();
+        votes.add(voter);
+        this.leaveVotes.set(peerId, votes);
+        this.countLeaveVotes(peerId);
+    }
+
+    /** Confirm a departure once enough players still at the table voted for it. @param {string} peerId */
+    countLeaveVotes(peerId) {
+        const votes = this.leaveVotes.get(peerId);
+        if (!votes || this.departed.has(peerId)) return;
+        const voters = this.liveOrder.filter((id) => id !== peerId);
+        const needed = Math.min(this.threshold, voters.length);
+        const counted = [...votes].filter((id) => voters.includes(id)).length;
+        if (counted >= needed) this.confirmDeparture(peerId);
+    }
+
+    /**
+     * Record that a player has left this deck, hand the leader role on if
+     * needed, and cancel the hand if it can no longer be finished.
+     * @param {string} peerId
+     */
+    confirmDeparture(peerId) {
+        const wasLeader = this.leaderId === peerId;
+        this.departed.add(peerId);
+        this.leaveVotes.delete(peerId);
+        this.nextHandReady.delete(peerId);
+        this.rejectPending((pending) => pending.peerId === peerId, `${peerId} has left the table.`);
+        for (const check of [...this.departureWaiters]) check();
+        this.logCardMessage("PLAYER LEFT", { departedId: peerId });
+        this.onPlayerDeparted?.(peerId);
+        if (wasLeader) {
+            this.nextHandReadySentTo = null;
+            this.onLeaderChanged?.(this.leaderId);
+        }
+        // Re-count the others: fewer voters are left, so fewer votes may be needed.
+        for (const suspect of [...this.leaveVotes.keys()]) this.countLeaveVotes(suspect);
+
+        // A deck that is not finished cannot be finished without the player
+        // who left. Once it is dealt, the hand goes on: a card that can no
+        // longer be opened (too few shares) cancels it when it is needed.
+        if (this.gameState?.phase !== "finished" && (this.awaitingDeck || !this.engine.deckReady)) {
+            this.cancelHand("A player left while the deck was being shuffled.");
+        }
+    }
+
+    /**
+     * Stop the current hand. Bets are void; the leader can deal the next hand
+     * to the players who are left.
+     * @param {string} reason
+     * @param {{broadcast?: boolean}} [options]
+     */
+    cancelHand(reason, { broadcast = true } = {}) {
+        const deckId = this.engine.deckId;
+        if (this.cancelledDeckId === deckId || this.gameState?.phase === "finished") return;
+        this.cancelledDeckId = deckId;
+        this.rejectPending(() => true, "The hand was cancelled.");
+        if (broadcast) this.broadcast({ action: "cancel_hand", deckId, reason });
+        this.onHandCancelled?.(reason);
+    }
+
+    /**
+     * Resolve to true as soon as `check()` holds, or false after `ms`.
+     * Re-checked whenever a departure is confirmed.
+     * @param {() => boolean} check
+     * @param {number} ms
+     * @returns {Promise<boolean>}
+     */
+    waitFor(check, ms) {
+        if (check()) return Promise.resolve(true);
+        return new Promise((resolve) => {
+            const waiter = () => {
+                if (!check()) return;
+                clearTimeout(timer);
+                this.departureWaiters.delete(waiter);
+                resolve(true);
+            };
+            const timer = setTimeout(() => {
+                this.departureWaiters.delete(waiter);
+                resolve(false);
+            }, ms);
+            this.departureWaiters.add(waiter);
+        });
+    }
+
+    // -------------------------------------------------------------- requests
+
+    /**
+     * Send a request and resolve with the matching response message.
+     * @param {string} peerId
+     * @param {string} expects Action of the response.
+     * @param {PokerMessage} message
+     * @returns {Promise<PokerMessage>}
+     */
+    request(peerId, expects, message) {
+        const requestId = `${this.me}-${Date.now()}-${++this.requestCounter}`;
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
-                this.pendingCardRequests.delete(requestId);
-                reject(new Error(`Timed out waiting for ${peerId} to send a card key.`));
-            }, 10000);
-
-            this.pendingCardRequests.set(requestId, {
-                peerId,
-                deckId,
-                dealPosition,
-                resolve,
-                reject,
-                timer,
+                this.pendingRequests.delete(requestId);
+                reject(new Error(`Timed out waiting for ${peerId}.`));
+            }, Poker.REQUEST_TIMEOUT_MS);
+            this.pendingRequests.set(requestId, {
+                peerId, deckId: message.deckId, dealPosition: message.dealPosition, expects, resolve, reject, timer,
             });
             try {
-                this.logCardMessage("SEND KEY REQUEST", {
-                    to: peerId, requestId, dealPosition, visibility,
+                this.logCardMessage(`SEND ${message.action.toUpperCase()}`, {
+                    to: peerId, requestId, dealPosition: message.dealPosition,
                 });
-                this.connectionManager.sendGameMessage(peerId, "Poker", message);
+                this.connectionManager.sendGameMessage(peerId, "Poker", { ...message, requestId });
             } catch (error) {
                 clearTimeout(timer);
-                this.pendingCardRequests.delete(requestId);
+                this.pendingRequests.delete(requestId);
                 reject(error);
             }
         });
     }
 
     /**
-     * Route an incoming Poker protocol message to its request or response handler.
+     * Ask one peer for a card key: by default its own, or with `keyOf` a
+     * departed player's key that the peer holds for its own hole card.
+     * @param {string} peerId
+     * @param {CardRequest & {keyOf?: string}} request
+     * @returns {Promise<number>}
+     */
+    async requestKeyFromPeer(peerId, request) {
+        const response = await this.request(peerId, "card_key", { action: "card_key_request", ...request });
+        if (!P2PEngine.cipher.isKey(response.key)) {
+            throw new Error(`${peerId} sent an invalid card key.`);
+        }
+        return response.key;
+    }
+
+    /** @param {(pending: PendingRequest) => boolean} match @param {string} reason */
+    rejectPending(match, reason) {
+        for (const [requestId, pending] of this.pendingRequests) {
+            if (!match(pending)) continue;
+            clearTimeout(pending.timer);
+            this.pendingRequests.delete(requestId);
+            pending.reject(new Error(reason));
+        }
+    }
+
+    // -------------------------------------------------------------- messages
+
+    /**
+     * Route an incoming Poker protocol message to its handler.
      * @param {PokerMessage} message
      * @param {string} from
      * @returns {Promise<void>}
@@ -363,67 +727,70 @@ class Poker extends Game {
         if (!message || typeof message.action !== "string") {
             throw new TypeError("Poker message must include an action.");
         }
-        if (message.action === "card_key_request") {
-            this.handleKeyRequest(message, from);
-        } else if (message.action === "card_key") {
-            this.handleKeyResult(message, from);
-        } else if (message.action === "player_action") {
-            if (!this.order || !this.order.includes(from) || typeof message.move !== "string" ||
-                !Number.isInteger(message.revision)) {
-                throw new Error("Invalid player action.");
-            }
-            if (typeof this.onPlayerAction === "function") {
-                this.onPlayerAction({ playerId: from, move: message.move,
+        switch (message.action) {
+            case "card_key_request": return this.handleKeyRequest(message, from);
+            case "key_share_request": return this.handleShareRequest(message, from);
+            case "card_key":
+            case "key_share": return this.handleResponse(message, from);
+            case "key_shares": return this.handleKeyShares(message, from);
+            case "leave_vote": return this.handleLeaveVote(message, from);
+            case "cancel_hand": return this.handleCancelHand(message, from);
+            case "player_action": {
+                if (!this.order || !this.order.includes(from) || this.departed.has(from) ||
+                    typeof message.move !== "string" || !Number.isInteger(message.revision)) {
+                    throw new Error("Invalid player action.");
+                }
+                this.onPlayerAction?.({ playerId: from, move: message.move,
                     amount: message.amount, revision: message.revision });
+                return;
             }
-        } else if (message.action === "chat_message") {
-            if (!this.connectionManager.peer_ids.includes(from) ||
-                typeof message.chatId !== "string" ||
-                typeof message.text !== "string" || message.text.length < 1 || message.text.length > 500) {
-                throw new Error("Invalid chat message.");
+            case "chat_message": {
+                if (!this.connectionManager.peer_ids.includes(from) ||
+                    typeof message.chatId !== "string" ||
+                    typeof message.text !== "string" || message.text.length < 1 || message.text.length > 500) {
+                    throw new Error("Invalid chat message.");
+                }
+                if (this.receivedChatMessages.has(message.chatId)) return;
+                this.rememberChat(message.chatId);
+                this.onChatMessage?.({ peerId: from, text: message.text });
+                return;
             }
-            if (this.receivedChatMessages.has(message.chatId)) return;
-            this.receivedChatMessages.add(message.chatId);
-            if (this.receivedChatMessages.size > 500) {
-                this.receivedChatMessages.delete(this.receivedChatMessages.values().next().value);
+            case "next_hand_ready": {
+                // Not tied to a betting revision, so it also works for cancelled
+                // hands and for a leader who took over. Cleared at each new hand.
+                if (this.leaderId !== this.me || !this.liveOrder.includes(from)) {
+                    throw new Error("Invalid next-hand readiness message.");
+                }
+                this.nextHandReady.add(from);
+                this.onNextHandReady?.(from);
+                return;
             }
-            this.onChatMessage?.({ peerId: from, text: message.text });
-        } else if (message.action === "next_hand_ready") {
-            if (!this.order || this.connectionManager.id !== this.order[0] ||
-                !this.order.includes(from) ||
-                !["showdown", "finished"].includes(this.gameState?.phase) ||
-                message.revision !== this.gameState.revision) {
-                throw new Error("Invalid next-hand readiness message.");
+            case "new_hand": {
+                if (from !== this.leaderId || (this.gameState && this.gameState.phase !== "finished")) {
+                    throw new Error("A new hand can only be started by the leader after a hand ends.");
+                }
+                this.resetForNextHand();
+                return;
             }
-            this.nextHandReady.add(from);
-            this.onNextHandReady?.(from);
-        } else if (message.action === "new_hand") {
-            if (!this.order || from !== this.order[0] || this.gameState?.phase !== "finished") {
-                throw new Error("A new hand can only be started by the room owner after a hand ends.");
-            }
-            this.resetForNextHand();
-        } else {
-            throw new Error(`Unknown Poker message action: ${message.action}`);
+            default:
+                throw new Error(`Unknown Poker message action: ${message.action}`);
         }
     }
 
     /**
-     * Send this peer's card key for one position, but only to a player allowed
-     * to see that card. The request names a position, not a value, so there is
-     * nothing for the requester to forge.
+     * Send a card key, but only to a player allowed to see that card. The
+     * request names a position, not a value, so there is nothing to forge.
+     * With `keyOf`, the card's owner hands over a departed player's key it
+     * received for its own hole card, and only at showdown.
      * @param {PokerMessage} message
      * @param {string} from
-     * @returns {void}
      */
     handleKeyRequest(message, from) {
         if (!this.engine.deckReady || !this.order) {
             throw new Error("Cannot hand out card keys before the final deck is ready.");
         }
         this.logCardMessage("RECEIVE KEY REQUEST", {
-            from,
-            requestId: message.requestId,
-            dealPosition: message.dealPosition,
-            visibility: message.visibility,
+            from, requestId: message.requestId, dealPosition: message.dealPosition, visibility: message.visibility,
         });
 
         const ownerId = this.getCardOwner(message.dealPosition);
@@ -431,65 +798,136 @@ class Poker extends Game {
             this.canRevealAtShowdown(ownerId);
         const expectedVisibility = ownerId === null || showdownReveal ? "public" : "private";
         if (typeof message.requestId !== "string" ||
-            message.deckId !== this.engine.deckId ||
-            from === this.connectionManager.id || !this.order.includes(from) ||
+            message.deckId !== this.engine.deckId || this.cancelledDeckId === message.deckId ||
+            from === this.me || !this.liveOrder.includes(from) ||
             message.ownerId !== ownerId || message.visibility !== expectedVisibility ||
             (expectedVisibility === "private" && from !== ownerId)) {
             throw new Error("Poker card-key request is not authorized.");
         }
 
-        this.connectionManager.sendGameMessage(from, "Poker", {
+        let key;
+        if (message.keyOf === undefined || message.keyOf === this.me) {
+            key = this.engine.getCardKey(message.dealPosition);
+        } else {
+            const held = this.heldKeys.get(message.dealPosition);
+            if (!this.departed.has(message.keyOf) || ownerId !== this.me || !showdownReveal || !held) {
+                throw new Error("Only a card's owner can hand over a departed player's key, at showdown.");
+            }
+            key = held[this.order.indexOf(message.keyOf)];
+        }
+        this.sendTo(from, {
             action: "card_key",
             requestId: message.requestId,
             deckId: message.deckId,
             dealPosition: message.dealPosition,
-            key: this.engine.getCardKey(message.dealPosition),
-        });
-        this.logCardMessage("SEND CARD KEY", {
-            to: from,
-            requestId: message.requestId,
-            dealPosition: message.dealPosition,
+            key,
         });
     }
 
     /**
-     * Match a card key to its outstanding request and resolve it.
+     * Send my share of a departed player's key for a community card. Shares
+     * are only released once the table agrees the player has left: otherwise
+     * a majority could rebuild a present player's key at will.
      * @param {PokerMessage} message
      * @param {string} from
-     * @returns {void}
+     * @returns {Promise<void>}
      */
-    handleKeyResult(message, from) {
-        this.logCardMessage("RECEIVE CARD KEY", {
-            from,
-            requestId: message.requestId,
-            dealPosition: message.dealPosition,
-        });
-        const pending = this.pendingCardRequests.get(message.requestId);
-        if (!pending || pending.peerId !== from ||
-            message.deckId !== pending.deckId || message.dealPosition !== pending.dealPosition ||
-            !P2PEngine.cipher.isKey(message.key)) {
-            throw new Error("Unexpected or invalid Poker card key.");
+    async handleShareRequest(message, from) {
+        if (typeof message.requestId !== "string" || !this.order ||
+            message.deckId !== this.engine.deckId || from === this.me ||
+            !this.liveOrder.includes(from) || !this.order.includes(message.peerId) ||
+            this.getCardOwner(message.dealPosition) !== null) {
+            throw new Error("Key-share request is not authorized.");
         }
+        if (!(await this.waitFor(() => this.departed.has(message.peerId), Poker.DEPARTURE_WAIT_MS))) {
+            throw new Error("Refusing to share the key of a player who has not left.");
+        }
+        const share = this.keyShares.get(message.peerId)?.[message.dealPosition];
+        if (share === undefined) {
+            throw new Error("This peer holds no share for that key.");
+        }
+        this.sendTo(from, {
+            action: "key_share",
+            requestId: message.requestId,
+            deckId: message.deckId,
+            dealPosition: message.dealPosition,
+            share,
+        });
+    }
 
+    /**
+     * Store the shares another player handed out for their community-card keys.
+     * @param {PokerMessage & {shares: Record<string, number>}} message
+     * @param {string} from
+     */
+    handleKeyShares(message, from) {
+        const positions = this.order ? this.boardPositions().map(String) : [];
+        const entries = Object.entries(message.shares || {});
+        if (!this.order || message.deckId !== this.engine.deckId || from === this.me ||
+            !this.order.includes(from) || this.keyShares.has(from) ||
+            entries.length !== positions.length ||
+            entries.some(([position, y]) => !positions.includes(position) ||
+                !Number.isInteger(y) || y < 0 || BigInt(y) >= P2PEngine.keySharing.PRIME)) {
+            throw new Error("Invalid key shares.");
+        }
+        this.keyShares.set(from, Object.fromEntries(entries.map(([position, y]) => [Number(position), y])));
+    }
+
+    /** @param {PokerMessage} message @param {string} from */
+    handleLeaveVote(message, from) {
+        if (!this.order || !this.liveOrder.includes(from) || !this.order.includes(message.peerId) ||
+            from === message.peerId) {
+            throw new Error("Invalid leave vote.");
+        }
+        this.addLeaveVote(message.peerId, from);
+    }
+
+    /**
+     * Another player cannot continue the hand. Accepted only from a player at
+     * the table, for this deck, and once someone has actually left, so a
+     * cancel cannot be used to void a hand that is going badly.
+     * @param {PokerMessage & {reason?: string}} message
+     * @param {string} from
+     * @returns {Promise<void>}
+     */
+    async handleCancelHand(message, from) {
+        if (!this.order || message.deckId !== this.engine.deckId || !this.liveOrder.includes(from)) {
+            throw new Error("Invalid cancel request.");
+        }
+        if (!(await this.waitFor(() => this.departed.size > 0, Poker.DEPARTURE_WAIT_MS))) {
+            throw new Error("Refusing to cancel a hand nobody has left.");
+        }
+        const reason = typeof message.reason === "string" ? message.reason.slice(0, 200) : "The hand was cancelled.";
+        this.cancelHand(reason, { broadcast: false });
+    }
+
+    /**
+     * Match a response to its outstanding request and resolve it.
+     * @param {PokerMessage} message
+     * @param {string} from
+     */
+    handleResponse(message, from) {
+        this.logCardMessage(`RECEIVE ${message.action.toUpperCase()}`, {
+            from, requestId: message.requestId, dealPosition: message.dealPosition,
+        });
+        const pending = this.pendingRequests.get(message.requestId);
+        if (!pending || pending.peerId !== from || pending.expects !== message.action ||
+            message.deckId !== pending.deckId || message.dealPosition !== pending.dealPosition) {
+            throw new Error("Unexpected Poker response.");
+        }
         clearTimeout(pending.timer);
-        this.pendingCardRequests.delete(message.requestId);
-        pending.resolve(message.key);
+        this.pendingRequests.delete(message.requestId);
+        pending.resolve(message);
     }
 
     /**
      * Emit a card-protocol event to the optional UI/test logger.
      * @param {string} action
      * @param {Object} details
-     * @returns {void}
      */
     logCardMessage(action, details) {
-        const entry = {
-            action,
-            peerId: this.connectionManager.id,
-            ...details,
-        };
         if (typeof this.onCardLog === "function") {
-            this.onCardLog(entry);
+            this.onCardLog({ action, peerId: this.me, ...details });
         }
     }
 }

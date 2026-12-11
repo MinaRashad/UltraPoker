@@ -54,6 +54,131 @@ const XorDeckCipher = {
 };
 
 /**
+ * Shamir secret sharing over the prime field GF(SHARE_PRIME): a key becomes
+ * the constant term of a random polynomial of degree threshold-1, and each
+ * holder receives one point on it. Any `threshold` points rebuild the key;
+ * fewer reveal nothing about it. This is the same polynomial code
+ * (Reed–Solomon) QR codes use, so surplus shares can also outvote bad ones.
+ */
+const KeySharing = {
+  /** Smallest prime above 2^32, so every 32-bit key is a field element. */
+  PRIME: 4294967311n,
+
+  /** @returns {bigint} A uniformly random field element. */
+  randomElement() {
+    const words = new Uint32Array(3);
+    globalThis.crypto.getRandomValues(words);
+    const value = (BigInt(words[0]) << 64n) | (BigInt(words[1]) << 32n) | BigInt(words[2]);
+    return value % KeySharing.PRIME;
+  },
+
+  /** @param {bigint} value @returns {bigint} */
+  mod(value) {
+    const r = value % KeySharing.PRIME;
+    return r >= 0n ? r : r + KeySharing.PRIME;
+  },
+
+  /** Modular inverse by Fermat's little theorem. @param {bigint} value @returns {bigint} */
+  inverse(value) {
+    let result = 1n;
+    let base = KeySharing.mod(value);
+    let exponent = KeySharing.PRIME - 2n;
+    while (exponent > 0n) {
+      if (exponent & 1n) result = (result * base) % KeySharing.PRIME;
+      base = (base * base) % KeySharing.PRIME;
+      exponent >>= 1n;
+    }
+    return result;
+  },
+
+  /**
+   * Split a secret into one share per x-coordinate.
+   * @param {number} secret
+   * @param {number[]} xs Distinct, non-zero x-coordinates of the share holders.
+   * @param {number} threshold How many shares rebuild the secret.
+   * @returns {number[]} The share for each x, in the same order.
+   */
+  split(secret, xs, threshold) {
+    const coefficients = [BigInt(secret)];
+    for (let i = 1; i < threshold; i += 1) coefficients.push(KeySharing.randomElement());
+    return xs.map((x) => {
+      let y = 0n;
+      for (let i = coefficients.length - 1; i >= 0; i -= 1) {
+        y = KeySharing.mod(y * BigInt(x) + coefficients[i]);
+      }
+      return Number(y);
+    });
+  },
+
+  /**
+   * Evaluate, at `x`, the polynomial through the given points (Lagrange).
+   * @param {{x: bigint, y: bigint}[]} points
+   * @param {bigint} x
+   * @returns {bigint}
+   */
+  interpolate(points, x) {
+    let total = 0n;
+    for (const [i, pi] of points.entries()) {
+      let numerator = 1n;
+      let denominator = 1n;
+      for (const [j, pj] of points.entries()) {
+        if (i === j) continue;
+        numerator = KeySharing.mod(numerator * (x - pj.x));
+        denominator = KeySharing.mod(denominator * (pi.x - pj.x));
+      }
+      total = KeySharing.mod(total + pi.y * numerator * KeySharing.inverse(denominator));
+    }
+    return total;
+  },
+
+  /**
+   * Rebuild a secret from at least `threshold` shares. With more shares than
+   * needed, every polynomial through `threshold` of them is tried and the one
+   * most shares agree with wins, so up to (shares - threshold) / 2 wrong
+   * shares are corrected rather than silently producing a wrong key.
+   * @param {{x: number, y: number}[]} shares
+   * @param {number} threshold
+   * @returns {number}
+   */
+  combine(shares, threshold) {
+    const points = shares.map(({ x, y }) => ({ x: BigInt(x), y: BigInt(y) }));
+    if (new Set(shares.map(({ x }) => x)).size !== shares.length) {
+      throw new Error("Key shares must come from distinct holders.");
+    }
+    if (points.length < threshold) {
+      throw new Error(`Need ${threshold} key shares but only ${points.length} arrived.`);
+    }
+    let best = null;
+    const subset = [];
+    const search = (start) => {
+      if (best?.agreeing === points.length) return;
+      if (subset.length === threshold) {
+        const agreeing = points.filter((p) => KeySharing.interpolate(subset, p.x) === p.y).length;
+        if (!best || agreeing > best.agreeing) {
+          best = { secret: KeySharing.interpolate(subset, 0n), agreeing };
+        }
+        return;
+      }
+      for (let i = start; i < points.length; i += 1) {
+        subset.push(points[i]);
+        search(i + 1);
+        subset.pop();
+      }
+    };
+    search(0);
+    // The true polynomial is unique only while the wrong shares are a minority
+    // of the surplus: 2 * wrong < shares - threshold + 1.
+    if (2 * best.agreeing <= points.length + threshold - 1) {
+      throw new Error("Too many key shares disagree to rebuild the key.");
+    }
+    if (best.secret > 0xffffffffn) {
+      throw new Error("Rebuilt key is out of range.");
+    }
+    return Number(best.secret);
+  },
+};
+
+/**
  * Generic two-phase mental-poker deck.
  *
  * Phase 1 (shuffle): each peer in order shuffles the whole deck and encrypts
@@ -68,6 +193,9 @@ const XorDeckCipher = {
 class P2PEngine {
   /** The cipher used for shuffle and card keys. */
   static cipher = XorDeckCipher;
+
+  /** Threshold secret sharing used to back up card keys. */
+  static keySharing = KeySharing;
 
   /**
    * @param {{deck?: string[], random?: () => number}} [options]
@@ -91,8 +219,10 @@ class P2PEngine {
     this.cardKeys = [];
     /** @type {Set<number>} Ceremony steps this peer has already performed. */
     this.processedSteps = new Set();
-    /** @type {((event: {stage: string, deck: number[]}) => void)|null} */
+    /** @type {((event: {stage: string, deck: number[]}) => void)|null} UI/test observer. */
     this.onDeckStage = null;
+    /** @type {((event: {stage: string, deck: number[]}) => void)[]} Game-layer listeners. */
+    this.deckListeners = [];
     /** @type {EngineConnectionManager|null} */
     this.connectionManager = null;
   }
@@ -220,6 +350,7 @@ class P2PEngine {
     this.shuffleKey = null;
     this.cardKeys = [];
     this.processedSteps.clear();
+    this.reportDeckStage("new-deck", []);
   }
 
   /**
@@ -368,9 +499,42 @@ class P2PEngine {
    * @returns {void}
    */
   reportDeckStage(stage, deck) {
+    for (const listener of this.deckListeners) listener({ stage, deck: [...deck] });
     if (typeof this.onDeckStage === "function") {
       this.onDeckStage({ stage, deck: [...deck] });
     }
+  }
+
+  /**
+   * Listen to deck stages ("new-deck", "after-shuffle", "after-lock",
+   * "fully-encrypted") alongside the single UI observer.
+   * @param {(event: {stage: string, deck: number[]}) => void} listener
+   * @returns {void}
+   */
+  addDeckListener(listener) {
+    this.deckListeners.push(listener);
+  }
+
+  /**
+   * Split this peer's card keys for the given positions into shares, one per
+   * other participant, so any `threshold` of them can rebuild a key if this
+   * peer leaves. Share x-coordinates are the holders' order index + 1.
+   * @param {number[]} positions Deal positions whose keys are backed up.
+   * @param {number} threshold
+   * @returns {Record<string, Record<number, number>>} holder ID → position → share.
+   */
+  createKeyShares(positions, threshold) {
+    const holders = this.order.filter((peerId) => peerId !== this.connectionManager.id);
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > holders.length) {
+      throw new RangeError("The share threshold must be between 1 and the number of other players.");
+    }
+    const xs = holders.map((peerId) => this.order.indexOf(peerId) + 1);
+    const shares = Object.fromEntries(holders.map((peerId) => [peerId, {}]));
+    for (const position of positions) {
+      const values = KeySharing.split(this.getCardKey(position), xs, threshold);
+      holders.forEach((peerId, index) => { shares[peerId][position] = values[index]; });
+    }
+    return shares;
   }
 
   /**
