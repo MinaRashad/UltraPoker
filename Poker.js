@@ -138,8 +138,8 @@ class Poker extends Game {
         this.cancelledDeckId = null;
         /** @type {boolean} A new hand was announced but its deck has not arrived. */
         this.awaitingDeck = false;
-        /** @type {Set<() => void>} Callbacks re-checked whenever a departure is confirmed. */
-        this.departureWaiters = new Set();
+        /** @type {Set<() => void>} Callbacks re-checked on a departure or when showdown opens. */
+        this.waiters = new Set();
 
         engine.attachConnectionManager(connectionManager);
         engine.addDeckListener(({ stage }) => this.handleDeckStage(stage));
@@ -257,11 +257,18 @@ class Poker extends Game {
     /** Open this peer's reveal gate after replay reaches showdown. */
     openShowdown() {
         this.showdownOpen = true;
+        this.notifyWaiters();
     }
 
-    /** Only hole cards of players still in the hand become public, and only during showdown. */
+    /**
+     * Only hole cards of players still in the hand become public, and only
+     * once this peer's own replay has reached the showdown. Requests keep
+     * being answered after this peer finishes its showdown, since slower
+     * players may still be revealing.
+     */
     canRevealAtShowdown(ownerId) {
-        if (!this.showdownOpen || !this.order || this.gameState?.phase !== "showdown" ||
+        if (!this.showdownOpen || !this.order ||
+            !["showdown", "finished"].includes(this.gameState?.phase) ||
             this.departed.has(ownerId)) {
             return false;
         }
@@ -601,7 +608,7 @@ class Poker extends Game {
         this.leaveVotes.delete(peerId);
         this.nextHandReady.delete(peerId);
         this.rejectPending((pending) => pending.peerId === peerId, `${peerId} has left the table.`);
-        for (const check of [...this.departureWaiters]) check();
+        this.notifyWaiters();
         this.logCardMessage("PLAYER LEFT", { departedId: peerId });
         this.onPlayerDeparted?.(peerId);
         if (wasLeader) {
@@ -636,7 +643,7 @@ class Poker extends Game {
 
     /**
      * Resolve to true as soon as `check()` holds, or false after `ms`.
-     * Re-checked whenever a departure is confirmed.
+     * Re-checked whenever a departure is confirmed or the showdown opens.
      * @param {() => boolean} check
      * @param {number} ms
      * @returns {Promise<boolean>}
@@ -647,15 +654,20 @@ class Poker extends Game {
             const waiter = () => {
                 if (!check()) return;
                 clearTimeout(timer);
-                this.departureWaiters.delete(waiter);
+                this.waiters.delete(waiter);
                 resolve(true);
             };
             const timer = setTimeout(() => {
-                this.departureWaiters.delete(waiter);
+                this.waiters.delete(waiter);
                 resolve(false);
             }, ms);
-            this.departureWaiters.add(waiter);
+            this.waiters.add(waiter);
         });
+    }
+
+    /** Re-check every pending `waitFor` condition. */
+    notifyWaiters() {
+        for (const check of [...this.waiters]) check();
     }
 
     // -------------------------------------------------------------- requests
@@ -785,7 +797,7 @@ class Poker extends Game {
      * @param {PokerMessage} message
      * @param {string} from
      */
-    handleKeyRequest(message, from) {
+    async handleKeyRequest(message, from) {
         if (!this.engine.deckReady || !this.order) {
             throw new Error("Cannot hand out card keys before the final deck is ready.");
         }
@@ -794,6 +806,18 @@ class Poker extends Game {
         });
 
         const ownerId = this.getCardOwner(message.dealPosition);
+        if (ownerId !== null && message.visibility === "public") {
+            // A showdown request can arrive before this peer has replayed the
+            // last move (it may still be animating the previous street). Wait
+            // until this peer reaches the showdown itself, and has agreed that
+            // the player whose key is asked for has left, instead of refusing.
+            const deckId = this.engine.deckId;
+            await this.waitFor(() => this.engine.deckId !== deckId ||
+                (this.canRevealAtShowdown(ownerId) &&
+                    (message.keyOf === undefined || message.keyOf === this.me ||
+                        this.departed.has(message.keyOf))),
+            Poker.REQUEST_TIMEOUT_MS);
+        }
         const showdownReveal = ownerId !== null && message.visibility === "public" &&
             this.canRevealAtShowdown(ownerId);
         const expectedVisibility = ownerId === null || showdownReveal ? "public" : "private";

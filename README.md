@@ -98,7 +98,11 @@ so there is nothing to forge.
 - Hole card: the key goes only to its owner.
 - Board card: the key goes to any player at the table.
 - Showdown: hole-card keys go to anyone, but only for players who have not
-  folded, and only once this peer's own replay has reached the showdown.
+  folded, and only once this peer's own replay has reached the showdown. This
+  check is what stops a player from claiming "showdown" mid-hand to see
+  everyone's cards. A request that arrives before this peer has caught up
+  waits for it instead of being refused, and requests are still answered after
+  this peer has finished its own showdown.
 
 If a card fails to decrypt, the requester leaves the game, because some player
 sent a wrong key. If the wrong key was one rebuilt for a player who left, the
