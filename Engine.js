@@ -209,6 +209,8 @@ class P2PEngine {
     this.EncryptedDeck = [];
     /** @type {string[]|null} Participant order; the leader is at index zero. */
     this.order = null;
+    /** @type {string[]} Peers who receive the final deck but hold no keys (spectators). */
+    this.observers = [];
     /** @type {string|null} Identifies the current hand's deck. */
     this.deckId = null;
     /** @type {boolean} Whether the final encrypted deck is ready for dealing. */
@@ -296,31 +298,57 @@ class P2PEngine {
   /**
    * Start a new hand's deck ceremony. Only the first peer in the order may start it.
    * @param {string[]} order Unique participant IDs, with the leader first.
-   * @param {EngineConnectionManager} [connectionManager]
+   * @param {{observers?: string[]}} [options] Observers receive the final deck
+   *   so they can follow the game, but take no part in the ceremony.
    * @returns {Promise<void>}
    */
-  async startDeckCeremony(order, connectionManager = this.connectionManager) {
+  async startDeckCeremony(order, { observers = [] } = {}) {
+    const connectionManager = this.connectionManager;
     if (!connectionManager) {
       throw new Error("A connection manager is required to start the deck ceremony.");
     }
-    this.attachConnectionManager(connectionManager);
     this.validateOrder(order);
+    this.validateObservers(observers, order);
     if (order[0] !== connectionManager.id) {
       throw new Error("Only the first peer in the order can start the deck ceremony.");
     }
 
-    this.resetDeck(order, P2PEngine.createDeckId());
+    this.resetDeck(order, P2PEngine.createDeckId(), observers);
     const deck = this.cardDefinitions.map((_, index) => index);
     this.reportDeckStage("before-encryption", deck);
 
-    // Every participant learns the order and deck ID before any deck arrives.
-    await Promise.all(order.slice(1).map((peerId) =>
-      connectionManager.sendReliableMessage(peerId, "deck_order", {
-        order: this.order,
-        deckId: this.deckId,
-      })
-    ));
+    // Everyone learns the order and deck ID before any deck arrives. An
+    // unreachable observer must not stop the ceremony.
+    await Promise.all([
+      ...order.slice(1).map((peerId) =>
+        connectionManager.sendReliableMessage(peerId, "deck_order", {
+          order: this.order, observers: this.observers, deckId: this.deckId,
+        })),
+      ...this.observers.map((peerId) =>
+        connectionManager.sendReliableMessage(peerId, "deck_order", {
+          order: this.order, observers: this.observers, deckId: this.deckId,
+        }).catch(() => {})),
+    ]);
     await this.processDeckStep(deck, 0);
+  }
+
+  /** Whether this peer only watches the current deck. @returns {boolean} */
+  get isObserver() {
+    return Boolean(this.order) && !this.order.includes(this.connectionManager?.id);
+  }
+
+  /**
+   * Observers must be unique, non-empty IDs that are not also participants.
+   * @param {unknown} observers
+   * @param {string[]} order
+   * @returns {asserts observers is string[]}
+   */
+  validateObservers(observers, order) {
+    if (!Array.isArray(observers) ||
+        observers.some((peerId) => typeof peerId !== "string" || peerId.length === 0 || order.includes(peerId)) ||
+        new Set(observers).size !== observers.length) {
+      throw new TypeError("Observers must be unique peer IDs that are not participants.");
+    }
   }
 
   /**
@@ -340,10 +368,12 @@ class P2PEngine {
    * Forget the previous hand's deck and keys.
    * @param {string[]} order
    * @param {string} deckId
+   * @param {string[]} [observers]
    * @returns {void}
    */
-  resetDeck(order, deckId) {
+  resetDeck(order, deckId, observers = []) {
     this.order = [...order];
+    this.observers = [...observers];
     this.deckId = deckId;
     this.deckReady = false;
     this.EncryptedDeck = [];
@@ -364,10 +394,13 @@ class P2PEngine {
     if (typeof message.deckId !== "string" || !/^[0-9a-f]{32}$/.test(message.deckId)) {
       throw new TypeError("Deck order must include a valid deck ID.");
     }
-    if (from !== message.order[0] || !message.order.includes(this.connectionManager.id)) {
+    const observers = message.observers ?? [];
+    this.validateObservers(observers, message.order);
+    const me = this.connectionManager.id;
+    if (from !== message.order[0] || !(message.order.includes(me) || observers.includes(me))) {
       throw new Error("Deck order must come from its leader and include this peer.");
     }
-    this.resetDeck(message.order, message.deckId);
+    this.resetDeck(message.order, message.deckId, observers);
   }
 
   /**
@@ -441,13 +474,14 @@ class P2PEngine {
     if (nextStep === playerCount * 2) {
       this.completeDeck(result);
       this.reportDeckStage("fully-encrypted", result);
-      await Promise.all(this.order
-        .filter((peerId) => peerId !== this.connectionManager.id)
-        .map((peerId) => this.connectionManager.sendReliableMessage(peerId, "deck_ready", {
-          deck: result,
-          order: this.order,
-          deckId: this.deckId,
-        })));
+      const payload = { deck: result, order: this.order, deckId: this.deckId };
+      await Promise.all([
+        ...this.order
+          .filter((peerId) => peerId !== this.connectionManager.id)
+          .map((peerId) => this.connectionManager.sendReliableMessage(peerId, "deck_ready", payload)),
+        ...this.observers.map((peerId) =>
+          this.connectionManager.sendReliableMessage(peerId, "deck_ready", payload).catch(() => {})),
+      ]);
       return;
     }
 
@@ -557,7 +591,9 @@ class P2PEngine {
     if (!this.order || message.deckId !== this.deckId ||
         from !== this.stepOwner(this.order.length * 2 - 1) ||
         JSON.stringify(message.order) !== JSON.stringify(this.order) ||
-        !this.processedSteps.has(this.order.length + this.order.indexOf(this.connectionManager.id))) {
+        // A participant must have locked the deck itself; an observer never does.
+        (!this.isObserver &&
+          !this.processedSteps.has(this.order.length + this.order.indexOf(this.connectionManager.id)))) {
       throw new Error("Received an invalid final encrypted deck.");
     }
     this.validateDeck(message.deck, false);

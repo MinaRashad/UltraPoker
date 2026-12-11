@@ -844,6 +844,10 @@
       let lastResultKey = "";
       let drawError = null;
       const pendingActions = new Map();
+      /** @type {Record<string, number>} Chips each player carries into the next hand. */
+      const chips = {};
+      /** This peer is out of chips and only watches the hand. */
+      const spectating = () => myIndex < 0;
 
       const me = () => connectionManager.id;
       const shortId = (id) => (id || "").slice(0, 6);
@@ -1121,13 +1125,22 @@
       function buildTable() {
         const order = poker.order;
         myIndex = order.indexOf(me());
-        if (myIndex < 0) throw new Error("You are not in this deck’s player order.");
+        if (myIndex < 0 && !poker.isSpectator) throw new Error("You are not in this deck’s player order.");
         seats = order.map((peerId, index) => createSeat(peerId, index));
-        // Opponents in play order, starting with the player after you.
-        const opponents = [];
-        for (let step = 1; step < order.length; step += 1) opponents.push(seats[(myIndex + step) % order.length].root);
-        $("opponents").replaceChildren(...opponents);
-        $("mySeatHolder").replaceChildren(seats[myIndex].root);
+        if (spectating()) {
+          // Out of chips: watch every seat, with no cards of your own.
+          $("opponents").replaceChildren(...seats.map((seat) => seat.root));
+          const note = document.createElement("div");
+          note.className = "waiting";
+          note.textContent = "You are out of chips and watching as a spectator. You see what the players see: the board and the cards shown at showdown.";
+          $("mySeatHolder").replaceChildren(note);
+        } else {
+          // Opponents in play order, starting with the player after you.
+          const opponents = [];
+          for (let step = 1; step < order.length; step += 1) opponents.push(seats[(myIndex + step) % order.length].root);
+          $("opponents").replaceChildren(...opponents);
+          $("mySeatHolder").replaceChildren(seats[myIndex].root);
+        }
 
         boardCards = Array.from({ length: 5 }, () => {
           const card = createCard();
@@ -1195,7 +1208,7 @@
           setBanner("Shuffling the deck", `Every player shuffles, then locks each card. ${steps.join(" · ")}`, { street: 0 });
           setWaiting("The deck is passed around the table twice. No one can see any card yet.");
         } else if (!drawn) {
-          setBanner("Dealing", "Collecting the other players’ keys for your two cards…", { street: 0 });
+          setBanner("Dealing", spectating() ? "Players are opening their hole cards…" : "Collecting the other players’ keys for your two cards…", { street: 0 });
           if (drawError) setWaiting(`Could not open your cards: ${drawError}`, true);
           else setWaiting("Opening your hole cards…");
         }
@@ -1220,6 +1233,12 @@
 
       // ======================================================= dealing
       async function draw() {
+        if (spectating()) {
+          // Spectators have no hole cards: follow the hand from the first move.
+          drawn = true;
+          startHand();
+          return;
+        }
         renderBanner();
         try {
           const playerCount = poker.order.length;
@@ -1242,8 +1261,9 @@
 
       // ===================================================== game rules
       // Every peer replays the same numbered actions, so all of them reach the
-      // same state without a server. Chips reset to 100 at the start of each hand.
-      const START_STACK = 100;
+      // same state without a server. Everyone starts with 200 chips and keeps
+      // what they win or lose; a player with no chips left is out of the game.
+      const START_STACK = 200;
       const SMALL_BLIND = 5;
       const BIG_BLIND = 10;
       const RAISE_BY = 20;
@@ -1257,30 +1277,43 @@
         if (gameStarted || !poker.order) return;
         gameStarted = true;
         const count = poker.order.length;
-        const stacks = Array(count).fill(START_STACK);
+        const stacks = poker.order.map((peerId) => chips[peerId] ?? START_STACK);
         const bets = Array(count).fill(0);
         const folded = Array(count).fill(false);
         const button = handNumber % count;
         handNumber += 1;
         const smallBlind = count > 2 ? (button + 1) % count : button;
         const bigBlind = (smallBlind + 1) % count;
-        stacks[smallBlind] -= SMALL_BLIND; bets[smallBlind] = SMALL_BLIND;
-        stacks[bigBlind] -= BIG_BLIND; bets[bigBlind] = BIG_BLIND;
+        // A short stack posts what it has and is all-in.
+        const smallPaid = Math.min(SMALL_BLIND, stacks[smallBlind]);
+        const bigPaid = Math.min(BIG_BLIND, stacks[bigBlind]);
+        stacks[smallBlind] -= smallPaid; bets[smallBlind] = smallPaid;
+        stacks[bigBlind] -= bigPaid; bets[bigBlind] = bigPaid;
         const lastAction = Array(count).fill("");
-        lastAction[smallBlind] = `Small blind ${SMALL_BLIND}`;
-        lastAction[bigBlind] = `Big blind ${BIG_BLIND}`;
+        lastAction[smallBlind] = `Small blind ${smallPaid}${stacks[smallBlind] ? "" : " (all-in)"}`;
+        lastAction[bigBlind] = `Big blind ${bigPaid}${stacks[bigBlind] ? "" : " (all-in)"}`;
         const state = {
           revision: 0, phase: "betting", round: 0, hand: handNumber,
-          pot: SMALL_BLIND + BIG_BLIND, bets, stacks, folded, lastAction,
+          pot: smallPaid + bigPaid, bets, stacks, folded, lastAction,
+          // Chips each player put in this hand, to split side pots at showdown.
+          contributed: [...bets],
           currentBet: BIG_BLIND, acted: [], board: [], hands: null, results: null,
           button: poker.order[button], smallBlind, bigBlind, currentPlayer: null,
         };
-        state.currentPlayer = poker.order[nextToAct(state, bigBlind)];
+        const next = nextToAct(state, bigBlind);
+        state.currentPlayer = next >= 0 ? poker.order[next] : null;
         addLog(`Hand ${handNumber}`, "hand");
-        addLog(`${who(poker.order[smallBlind])} ${verb(poker.order[smallBlind], "post", "posts")} the small blind (${SMALL_BLIND})`, "blind");
-        addLog(`${who(poker.order[bigBlind])} ${verb(poker.order[bigBlind], "post", "posts")} the big blind (${BIG_BLIND})`, "blind");
+        addLog(`${who(poker.order[smallBlind])} ${verb(poker.order[smallBlind], "post", "posts")} the small blind (${smallPaid})`, "blind");
+        addLog(`${who(poker.order[bigBlind])} ${verb(poker.order[bigBlind], "post", "posts")} the big blind (${bigPaid})`, "blind");
         play("bet", 0.5);
         broadcastState(state);
+        if (bettingDone(state)) {
+          // The blinds put everyone who could act all-in: deal the board.
+          gameBusy = true;
+          runStreets(state).catch((error) => toast(`Could not deal: ${error.message || error}`))
+            .finally(() => { gameBusy = false; drainActions(); });
+          return;
+        }
         drainActions();
       }
 
@@ -1340,6 +1373,7 @@
           const amount = Math.min(state.stacks[index], due + (move === "raise" ? RAISE_BY : 0));
           state.stacks[index] -= amount;
           state.bets[index] += amount;
+          state.contributed[index] += amount;
           state.pot += amount;
           const allIn = state.stacks[index] === 0;
           if (state.bets[index] > state.currentBet) {
@@ -1415,13 +1449,39 @@
         state.stacks[winnerIndex] += amount;
         state.phase = "finished";
         state.currentPlayer = null;
-        state.results = { type: "uncontested", winners: [winnerId], amount };
+        state.results = { type: "uncontested", winners: [winnerId], amount, payouts: { [winnerId]: amount } };
         state.pot = 0;
         addLog(`${who(winnerId)} ${verb(winnerId, "win", "wins")} ${amount} · everyone else folded or left`, "win");
+        endHand(state);
         broadcastState(state);
       }
 
-      /** The hand cannot continue: show why. Bets are void; chips reset next hand anyway. */
+      /**
+       * Carry each player's chips into the next hand and knock out anyone who
+       * has none left. Every peer replays the same hand, so every peer knocks
+       * out the same players.
+       */
+      function endHand(state) {
+        poker.order.forEach((peerId, i) => { chips[peerId] = state.stacks[i]; });
+        const busted = poker.order.filter((peerId, i) => state.stacks[i] === 0 && !poker.departed.has(peerId));
+        const previousLeader = poker.leaderId;
+        poker.eliminate(busted);
+        if (poker.leaderId && poker.leaderId !== previousLeader && poker.seated.length > 1) {
+          addLog(`${who(poker.leaderId)} ${verb(poker.leaderId, "are", "is")} now the host`, "sys");
+          if (poker.leaderId === me()) toast("You are now the host");
+        }
+        for (const peerId of busted) {
+          addLog(`${who(peerId)} ${verb(peerId, "are", "is")} out of chips`, "sys");
+        }
+        if (busted.includes(me())) toast("You are out of chips. Stay to watch the rest of the game.");
+        const seated = poker.seated;
+        if (seated.length === 1) {
+          state.results.champion = seated[0];
+          addLog(`${who(seated[0])} ${verb(seated[0], "win", "wins")} the game`, "win");
+        }
+      }
+
+      /** The hand cannot continue: show why. Bets are void, so everyone keeps the chips they started it with. */
       function cancelCurrentHand(reason) {
         if (!poker.order) return;
         if (!gameStarted) {
@@ -1431,12 +1491,13 @@
         }
         const count = poker.order.length;
         const state = poker.gameState || {
-          revision: 0, round: 0, hand: handNumber, bets: Array(count).fill(0),
-          stacks: Array(count).fill(START_STACK), folded: Array(count).fill(false),
+          revision: 0, round: 0, hand: handNumber, folded: Array(count).fill(false),
           lastAction: Array(count).fill(""), currentBet: 0, acted: [], board: [], hands: null,
           button: null, smallBlind: -1, bigBlind: -1,
         };
         if (state.phase === "finished") return;
+        state.stacks = poker.order.map((peerId) => chips[peerId] ?? START_STACK);
+        state.bets = Array(count).fill(0);
         state.phase = "finished";
         state.currentPlayer = null;
         state.dealing = false;
@@ -1503,26 +1564,86 @@
           const peerId = poker.order[i];
           return { peerId, index: i, hole: state.hands[peerId], best: bestHand(state.hands[peerId].concat(state.board)) };
         }).sort((a, b) => compareScores(b.best.score, a.best.score));
-        const winners = entries.filter((e) => compareScores(e.best.score, entries[0].best.score) === 0);
+
         const amount = state.pot;
-        const share = Math.floor(amount / winners.length);
-        const remainder = amount - share * winners.length;
-        winners.forEach((entry, i) => { state.stacks[entry.index] += share + (i === 0 ? remainder : 0); });
+        const pots = splitPots(state, entries);
+        const payouts = {};
+        for (const pot of pots) {
+          const share = Math.floor(pot.amount / pot.winners.length);
+          const remainder = pot.amount - share * pot.winners.length;
+          pot.winners.forEach((entry, i) => {
+            const won = share + (i === 0 ? remainder : 0);
+            state.stacks[entry.index] += won;
+            payouts[entry.peerId] = (payouts[entry.peerId] || 0) + won;
+          });
+        }
+        // The main pot is the one every player still in the hand can win.
+        const winners = pots[0].winners;
 
         state.results = {
-          type: "showdown", entries, amount, share,
+          type: "showdown", entries, amount, payouts,
+          share: Math.floor(pots[0].amount / winners.length),
           winners: winners.map((e) => e.peerId),
-          explanation: explainShowdown(entries, winners),
+          explanation: [explainShowdown(entries, winners), ...pots.slice(1).map(explainSidePot)].join(" "),
         };
         state.pot = 0;
         state.phase = "finished";
         for (const entry of entries) {
           addLog(`${who(entry.peerId)} ${verb(entry.peerId, "show", "shows")} ${entry.best.name}`, "sys");
         }
-        addLog(winners.length > 1
-          ? `Split pot: ${winners.map((e) => who(e.peerId)).join(" and ")} get ${share} each`
-          : `${who(winners[0].peerId)} ${verb(winners[0].peerId, "win", "wins")} ${amount} with ${winners[0].best.name}`, "win");
+        for (const [peerId, won] of Object.entries(payouts)) {
+          addLog(`${who(peerId)} ${verb(peerId, "win", "wins")} ${won}`, "win");
+        }
+        endHand(state);
         broadcastState(state);
+      }
+
+      /**
+       * Split the pot by how much each player put in. A player who is all-in
+       * for less can only win that much from each other player; the rest forms
+       * side pots for the players who put in more. Players who folded or left
+       * add to the pots but cannot win them.
+       * @returns {{amount: number, entries: Object[], winners: Object[]}[]} Main pot first.
+       */
+      function splitPots(state, entries) {
+        const levels = [...new Set(state.contributed.filter((c) => c > 0))].sort((a, b) => a - b);
+        const pots = [];
+        let previous = 0;
+        for (const level of levels) {
+          const amount = state.contributed.reduce((sum, c) => sum + Math.max(0, Math.min(c, level) - previous), 0);
+          const eligible = entries.filter((e) => state.contributed[e.index] >= level);
+          previous = level;
+          if (eligible.length === 0) {
+            // Only folded or departed players put this much in: it goes to the pot below.
+            if (pots.length) pots[pots.length - 1].amount += amount;
+            else pots.push({ amount, entries, winners: [] });
+            continue;
+          }
+          // Merge layers that the same players can win.
+          const last = pots[pots.length - 1];
+          if (last && last.entries.length === eligible.length) {
+            last.amount += amount;
+          } else {
+            pots.push({ amount, entries: eligible, winners: [] });
+          }
+        }
+        for (const pot of pots) {
+          // Entries are sorted best first, so the winners lead each list.
+          pot.winners = pot.entries.filter((e) => compareScores(e.best.score, pot.entries[0].best.score) === 0);
+        }
+        return pots;
+      }
+
+      /** One sentence on who took a side pot, and why. */
+      function explainSidePot(pot) {
+        if (pot.entries.length === 1) {
+          const id = pot.entries[0].peerId;
+          return `${who(id)} ${verb(id, "get", "gets")} back ${pot.amount} chips nobody else could match.`;
+        }
+        const names = listNames(pot.winners.map((e) => e.peerId));
+        return pot.winners.length > 1
+          ? `A side pot of ${pot.amount} is split between ${names}.`
+          : `A side pot of ${pot.amount}, which only players with more chips in could win, goes to ${names} with ${pot.winners[0].best.name}.`;
       }
 
       function explainShowdown(entries, winners) {
@@ -1645,7 +1766,7 @@
 
         // Your current hand, as a hint
         const mineSeat = seats[myIndex];
-        if (myCards.length === 2 && !results) {
+        if (mineSeat && myCards.length === 2 && !results) {
           const hint = handHint(myCards, state.board);
           mineSeat.hand.textContent = state.folded[myIndex] ? "You folded" : hint.text;
           renderRankings(state.folded[myIndex] ? -1 : hint.category);
@@ -1705,6 +1826,10 @@
           setBanner("Showdown", "Players still in the hand reveal their cards…", { street: 5 });
         } else if (state.results?.type === "cancelled") {
           setBanner("Hand cancelled", state.results.reason, { street: -1 });
+        } else if (state.results?.champion) {
+          const champion = state.results.champion;
+          setBanner(champion === me() ? "You win the game!" : `${nameOf(champion)} wins the game`,
+            "Everyone else is out of chips or has left", { won: champion === me(), street: 6 });
         } else if (state.results) {
           const r = state.results;
           const iWon = r.winners.includes(me());
@@ -1733,6 +1858,7 @@
         $("waitingNote").hidden = myTurn;
         if (myTurn) return;
         if (state.phase === "showdown") setWaiting("Revealing hands…");
+        else if (spectating()) setWaiting(state.currentPlayer ? `Watching · ${nameOf(state.currentPlayer)} to act.` : "Watching · dealing…");
         else if (state.folded[myIndex]) setWaiting("You folded. Watching the rest of the hand.");
         else if (state.dealing || !state.currentPlayer) setWaiting("Dealing…");
         else setWaiting(`Waiting for ${nameOf(state.currentPlayer)} to act.`);
@@ -1741,7 +1867,7 @@
       function renderResult(state) {
         const r = state.results;
         const panel = $("result");
-        const key = `${state.hand}:${poker.nextHandReady.size}:${poker.leaderId}:${poker.liveOrder.length}`;
+        const key = `${state.hand}:${poker.nextHandReady.size}:${poker.leaderId}:${poker.seated.length}`;
         if (panel.dataset.key === key) return;
         panel.dataset.key = key;
         panel.replaceChildren();
@@ -1750,8 +1876,13 @@
         title.className = "result-title";
         if (r.type === "cancelled") {
           title.textContent = "Hand cancelled";
-        } else if (r.winners.length > 1) {
-          title.innerHTML = `Split pot · <span class="amount">${r.share} each</span>`;
+        } else if (Object.keys(r.payouts).length > 1) {
+          // Several players won chips: a split pot, side pots, or both.
+          title.textContent = "Pot split · ";
+          const amount = document.createElement("span");
+          amount.className = "amount";
+          amount.textContent = Object.entries(r.payouts).map(([id, won]) => `${who(id)} ${won}`).join(" · ");
+          title.append(amount);
         } else {
           title.textContent = `🏆 ${who(r.winners[0])} ${verb(r.winners[0], "win", "wins")} `;
           const amount = document.createElement("span");
@@ -1803,10 +1934,14 @@
 
         const next = document.createElement("div");
         next.className = "next-row";
-        const live = poker.liveOrder;
+        // The next hand is dealt to the players still at the table with chips.
+        const live = poker.seated;
         if (live.length < 2) {
           const note = document.createElement("p");
-          note.textContent = "Everyone else has left the table.";
+          note.className = "result-why";
+          note.textContent = live.length === 1
+            ? `🏆 ${who(live[0])} ${verb(live[0], "win", "wins")} the game: everyone else is out of chips or has left.`
+            : "Game over: nobody with chips is left at the table.";
           next.append(note);
         } else if (poker.leaderId === me()) {
           const ready = live.filter((id) => id === me() || poker.nextHandReady.has(id)).length;
@@ -1818,7 +1953,7 @@
           button.disabled = !everyoneReady;
           button.addEventListener("click", startNextHand);
           const note = document.createElement("p");
-          note.textContent = everyoneReady ? "Everyone is ready. Chips reset to 100 each hand." : `Waiting for players to finish the hand (${ready}/${live.length} ready)…`;
+          note.textContent = everyoneReady ? "Everyone is ready. Chips carry over to the next hand." : `Waiting for players to finish the hand (${ready}/${live.length} ready)…`;
           next.append(button, note);
         } else {
           const note = document.createElement("p");
@@ -1830,9 +1965,10 @@
 
       async function startNextHand() {
         try {
-          // Players who left are dropped; everyone else keeps their seat order.
-          const order = poker.beginNextHand();
-          await engine.startDeckCeremony(order);
+          // Players who left or ran out of chips are dropped; everyone else
+          // keeps their seat order. Knocked-out players still here watch.
+          const { order, observers } = poker.beginNextHand();
+          await engine.startDeckCeremony(order, { observers });
         } catch (error) {
           toast(`Could not deal: ${error.message || error}`);
         }
@@ -1910,7 +2046,9 @@
             setTimeout(draw, 600);
           }
           if (tableBuilt) {
-            $("peersLabel").textContent = `${poker.liveOrder.length} players · ${poker.liveOrder.filter((id) => id === me() || isOpen(id)).length} online`;
+            const watching = poker.spectators.filter((id) => id === me() || isOpen(id)).length;
+            $("peersLabel").textContent = `${poker.liveOrder.length} players · ${poker.liveOrder.filter((id) => id === me() || isOpen(id)).length} online` +
+              (watching ? ` · ${watching} watching` : "");
             if (!poker.gameState) renderSeatsIdle();
           }
         } catch (error) {

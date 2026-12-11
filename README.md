@@ -136,11 +136,38 @@ same order, so they all reach the same state.
 
 Rules in the demo are kept simple:
 
-- Chips reset to 100 at the start of every hand.
-- Blinds are 5/10, and a raise is a fixed +20.
+- Everyone starts with 200 chips, and chips carry over from hand to hand.
+- Blinds are 5/10, and a raise is a fixed +20. A player who cannot cover a
+  blind posts what they have and is all-in.
+- The pot is split into side pots by how much each player put in. A player
+  who is all-in for less can only win that much from each opponent. Chips
+  nobody else matched go back to the player who bet them.
 - The dealer button rotates each hand.
 - The hand evaluator handles five of a kind, the A-2-3-4-5 straight, and the
-  royal flush. It explains why the winner won, down to the kicker.
+  royal flush. It explains why the winner won, down to the kicker, and who
+  took each side pot.
+- A cancelled hand changes nobody's chips.
+
+### Running out of chips: spectators
+
+A player left with no chips at the end of a hand is **out of the game**. Every
+peer replays the same hand, so every peer knocks out the same players at the
+same moment, without a message.
+
+- **Knocked-out players are left out of every later deal.** Each hand already
+  starts with a fresh deck, shuffled and encrypted by the players in that
+  hand. Dealing the next hand to the remaining players rebuilds and
+  re-encrypts the deck without the knocked-out player, so no cards need to be
+  burnt or carried over.
+- **They can stay as spectators.** The leader names them as *observers* of the
+  next deck. Observers receive the deck order and the final encrypted deck,
+  and every move, so they replay the game like everyone else. They hold no
+  keys and take no part in the shuffle.
+- **Spectators see what is public, nothing more.** Players send them keys for
+  board cards and for the hands shown at showdown, but never for hole cards.
+  They hold no key shares, do not vote on departures, and the next hand does
+  not wait for them.
+- **The game ends** when only one player with chips is left at the table.
 
 ## When a player leaves
 
@@ -154,6 +181,12 @@ votes that the player has left. The table treats a player as gone once a
 majority of the seats have voted, `t = n // 2 + 1`, or every other remaining
 player if fewer than `t` are left. A single peer's lost connection is not
 enough, because it could be that peer's own network that failed.
+
+Needing a majority is also what makes a network split safe. If five players
+split into a group of three and a group of two, the three agree that the
+other two left and carry on. The two can never reach three votes, so they
+cannot remove anyone or rebuild anyone's keys. Once they notice the others are
+unreachable, they cancel the hand on their side.
 
 A timeout alone no longer makes a player leave the game: being unreachable is
 not the same as being dishonest. Only a card that fails to decrypt does.
@@ -206,7 +239,8 @@ The hand is **cancelled**, and nobody's chips change, if:
 - someone leaves while hole cards are still being drawn, because the owner does
   not yet hold the missing key;
 - a key cannot be rebuilt because fewer than `t` players are left, or a rebuilt
-  key does not open its card.
+  key does not open its card;
+- players are unreachable but too few are left to agree they have gone.
 
 The hand is not cancelled just because fewer than `t` players remain: it is
 cancelled only when a card actually cannot be opened. A cancel message from
@@ -217,8 +251,9 @@ used to void a hand that is going badly.
 
 The leader only matters between hands: they pick the seat order, start the deck
 ceremony, and deal the next hand once everyone is ready. The leader is defined
-as **the first seat still at the table**. When the leader leaves, every peer
-already knows who the next leader is, without exchanging any message. The
+as **the first seat still at the table with chips**. When the leader leaves or
+runs out of chips, every peer already knows who the next leader is, without
+exchanging any message. The
 next hand is dealt to the players who remain, in their original seat order.
 Players send their "ready for the next hand" message again whenever the leader
 changes.

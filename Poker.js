@@ -140,6 +140,8 @@ class Poker extends Game {
         this.awaitingDeck = false;
         /** @type {Set<() => void>} Callbacks re-checked on a departure or when showdown opens. */
         this.waiters = new Set();
+        /** @type {Set<string>} Players out of chips. Kept across hands: they only watch. */
+        this.eliminated = new Set();
 
         engine.attachConnectionManager(connectionManager);
         engine.addDeckListener(({ stage }) => this.handleDeckStage(stage));
@@ -176,14 +178,40 @@ class Poker extends Game {
         return this.order ? this.order.filter((peerId) => !this.departed.has(peerId)) : [];
     }
 
+    /** Players still at the table who have chips, in seat order: the next hand's seats. @returns {string[]} */
+    get seated() {
+        return this.liveOrder.filter((peerId) => !this.eliminated.has(peerId));
+    }
+
+    /** Spectators of the current deck: players who ran out of chips and stayed. @returns {string[]} */
+    get spectators() {
+        return this.engine.observers;
+    }
+
+    /** Whether this peer only watches the current hand. @returns {boolean} */
+    get isSpectator() {
+        return this.engine.isObserver;
+    }
+
     /**
      * The leader starts each deck ceremony and the next hand. It is simply the
-     * first seat still at the table, so when the leader leaves every peer
-     * agrees on the successor without a message, and the seat order is kept.
+     * first seat still at the table with chips, so when the leader leaves or
+     * runs out of chips every peer agrees on the successor without a message,
+     * and the seat order is kept.
      * @returns {string|null}
      */
     get leaderId() {
-        return this.liveOrder[0] ?? null;
+        return this.seated[0] ?? null;
+    }
+
+    /**
+     * Mark players who ran out of chips. Every peer replays the same hand, so
+     * every peer eliminates the same players. They are left out of every
+     * later deck and may stay as spectators.
+     * @param {string[]} peerIds
+     */
+    eliminate(peerIds) {
+        for (const peerId of peerIds) this.eliminated.add(peerId);
     }
 
     /**
@@ -221,9 +249,9 @@ class Poker extends Game {
         }
     }
 
-    /** Send a Poker message to every other player still at the table. */
+    /** Send a Poker message to every other player still at the table, and to spectators. */
     broadcast(payload) {
-        for (const peerId of this.liveOrder) {
+        for (const peerId of [...this.liveOrder, ...this.spectators]) {
             if (peerId !== this.me) this.sendTo(peerId, payload);
         }
     }
@@ -288,7 +316,8 @@ class Poker extends Game {
         const leader = this.leaderId;
         const deckId = this.engine.deckId;
         const target = `${leader}:${deckId}`;
-        if (!leader || leader === this.me || this.gameState?.phase !== "finished" ||
+        if (!leader || leader === this.me || !this.seated.includes(this.me) ||
+            this.gameState?.phase !== "finished" ||
             this.nextHandReadySentTo === target) return;
         if (this.sendTo(leader, { action: "next_hand_ready", deckId })) {
             this.nextHandReadySentTo = target;
@@ -297,21 +326,24 @@ class Poker extends Game {
 
     /**
      * Start the next hand once every remaining player is ready. Returns the
-     * new seat order (players who left are dropped, the rest keep their order)
-     * for the leader to start the next deck ceremony with.
-     * @returns {string[]}
+     * new seat order and spectators for the leader to start the next deck
+     * ceremony with: players who left or ran out of chips are dropped, the
+     * rest keep their order, and eliminated players still connected watch.
+     * @returns {{order: string[], observers: string[]}}
      */
     beginNextHand() {
-        const order = this.liveOrder;
-        if (this.leaderId !== this.me || this.gameState?.phase !== "finished" ||
+        const order = this.seated;
+        if (this.leaderId !== this.me || this.gameState?.phase !== "finished" || order.length < 2 ||
             !order.every((peerId) => peerId === this.me || this.nextHandReady.has(peerId))) {
             throw new Error("Wait until every player is ready for the next hand.");
         }
-        for (const peerId of order) {
+        const observers = [...new Set([...this.spectators, ...this.liveOrder])]
+            .filter((peerId) => this.eliminated.has(peerId) && this.isConnected(peerId));
+        for (const peerId of [...order, ...observers]) {
             if (peerId !== this.me) this.sendTo(peerId, { action: "new_hand" });
         }
         this.resetForNextHand();
-        return order;
+        return { order, observers };
     }
 
     /** Reset local gameplay state when a fresh hand is announced. */
@@ -425,8 +457,13 @@ class Poker extends Game {
                 } catch (error) {
                     // Unreachable is not the same as dishonest: wait for the
                     // table to agree the player has left, then work around them.
-                    if (this.cancelledDeckId === request.deckId ||
-                        !(await this.waitFor(() => this.departed.has(peerId), Poker.DEPARTURE_WAIT_MS))) {
+                    if (this.cancelledDeckId === request.deckId) throw error;
+                    if (!(await this.waitFor(() => this.departed.has(peerId), Poker.DEPARTURE_WAIT_MS))) {
+                        // Gone, but too few players are left to agree on it (a majority
+                        // of the seats is needed). This side cannot finish the hand.
+                        if (!this.isConnected(peerId)) {
+                            this.cancelHand("Lost contact with too many players to finish the hand.");
+                        }
                         throw error;
                     }
                 }
@@ -537,7 +574,8 @@ class Poker extends Game {
     /** Hand out my key shares for the community cards to every other player. */
     distributeKeyShares() {
         // Two players cannot back each other up: the survivor would hold every share.
-        if (!this.order || this.order.length < 3) return;
+        // Spectators hold no keys.
+        if (!this.order || this.order.length < 3 || this.isSpectator) return;
         const shares = this.engine.createKeyShares(this.boardPositions(), this.threshold);
         for (const [peerId, values] of Object.entries(shares)) {
             this.sendTo(peerId, { action: "key_shares", deckId: this.engine.deckId, shares: values });
@@ -566,7 +604,8 @@ class Poker extends Game {
      * @returns {void}
      */
     reportDisconnect(peerId) {
-        if (this.hasLeftGame || !this.order?.includes(peerId) || peerId === this.me ||
+        // Spectators do not vote: only players decide who has left the hand.
+        if (this.hasLeftGame || this.isSpectator || !this.order?.includes(peerId) || peerId === this.me ||
             this.departed.has(peerId)) return;
         this.broadcast({ action: "leave_vote", peerId });
         this.addLeaveVote(peerId, this.me);
@@ -823,7 +862,10 @@ class Poker extends Game {
         const expectedVisibility = ownerId === null || showdownReveal ? "public" : "private";
         if (typeof message.requestId !== "string" ||
             message.deckId !== this.engine.deckId || this.cancelledDeckId === message.deckId ||
-            from === this.me || !this.liveOrder.includes(from) ||
+            from === this.me ||
+            // Spectators may receive keys for public cards only.
+            !(this.liveOrder.includes(from) ||
+                (this.spectators.includes(from) && expectedVisibility === "public")) ||
             message.ownerId !== ownerId || message.visibility !== expectedVisibility ||
             (expectedVisibility === "private" && from !== ownerId)) {
             throw new Error("Poker card-key request is not authorized.");
@@ -859,7 +901,8 @@ class Poker extends Game {
     async handleShareRequest(message, from) {
         if (typeof message.requestId !== "string" || !this.order ||
             message.deckId !== this.engine.deckId || from === this.me ||
-            !this.liveOrder.includes(from) || !this.order.includes(message.peerId) ||
+            !(this.liveOrder.includes(from) || this.spectators.includes(from)) ||
+            !this.order.includes(message.peerId) ||
             this.getCardOwner(message.dealPosition) !== null) {
             throw new Error("Key-share request is not authorized.");
         }
@@ -918,7 +961,11 @@ class Poker extends Game {
         if (!this.order || message.deckId !== this.engine.deckId || !this.liveOrder.includes(from)) {
             throw new Error("Invalid cancel request.");
         }
-        if (!(await this.waitFor(() => this.departed.size > 0, Poker.DEPARTURE_WAIT_MS))) {
+        // Only accept it if a player really is gone: agreed by the table, or at
+        // least unreachable from here too.
+        const someoneGone = () => this.departed.size > 0 ||
+            this.order.some((peerId) => peerId !== this.me && !this.isConnected(peerId));
+        if (!(await this.waitFor(someoneGone, Poker.DEPARTURE_WAIT_MS))) {
             throw new Error("Refusing to cancel a hand nobody has left.");
         }
         const reason = typeof message.reason === "string" ? message.reason.slice(0, 200) : "The hand was cancelled.";
